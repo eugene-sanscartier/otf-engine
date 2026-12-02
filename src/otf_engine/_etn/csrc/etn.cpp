@@ -31,7 +31,6 @@ void ETN::eval_bonds(const NeighList& list, double* inputs_out, double* bonds_ou
         int valid_count = 0;
         calc_neighbor_rows(jnum, dr);
 
-        // Input vector
         for (int jj = 0; jj < jnum; jj++) {
             const int j = nbrs[jj];
             const int jtype = list.types[j];
@@ -58,7 +57,6 @@ void ETN::eval_bonds(const NeighList& list, double* inputs_out, double* bonds_ou
             }
         }
 
-        // Tensor train, forwards
         for (int c = 0; c < core_count; c++) {
             const CovariantShape& left = bond_shapes[c];
             const CovariantShape& right = bond_shapes[c + 1];
@@ -71,7 +69,6 @@ void ETN::eval_bonds(const NeighList& list, double* inputs_out, double* bonds_ou
                     const int m1_stride = n3_count * n2_count;
                     double* block_products = atom_core_products.data() + t.products_offset + block.products_offset;
 
-                    // The block contracted with the left bond, once per m1
                     for (int m1 = -block.l1; m1 <= block.l1; m1++) {
                         const double* pu = u + left.index(block.l1, m1);
                         double* products = block_products + (m1 + block.l1) * m1_stride;
@@ -104,7 +101,6 @@ void ETN::eval_bonds(const NeighList& list, double* inputs_out, double* bonds_ou
     }
 }
 
-/* ---------------------------------------------------------------------- */
 void ETN::grow_neighbor_rows(int jnum) {
     if (rows_size >= jnum) return;
     rows_size = jnum;
@@ -112,24 +108,8 @@ void ETN::grow_neighbor_rows(int jnum) {
     neighbor_harmonics.resize(rows_size * harmonic_count);
     neighbor_radial_vals.resize((size_t) rows_size * radial_basis_size);
     neighbor_radial_ders.resize((size_t) rows_size * radial_basis_size);
-    neighbor_harmonic_tangents.resize(rows_size * harmonic_count);
-    neighbor_dist_tangents.resize(rows_size);
 }
 
-/* ----------------------------------------------------------------------
-   The backwards pass through the tensor train gives the core columns of
-   the site-energy gradient. dE_i/dv gives the radial and species-pair
-   columns: the channel of a neighbor is b_n = sum_n' basis_n' S(n', n),
-   with S_l = A_l B_l for its species pair.
-
-   Without the nonlinear columns, the site energy of a last-core column is
-   bilinear in the last bond and the input vector. Its force gradient is
-   the force pass of PairETN::compute applied to its derivative with
-   respect to the input vector. One backwards pass carries the seeds of
-   all columns, one value per seed. The passes of A atoms run together,
-   with the lane of the atom innermost. The last core has no imaginary
-   part.
-------------------------------------------------------------------------- */
 template <int A>
 void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* force_grad, double* virial_grad, bool nonlinear) {
     if (nonlinear && force_grad)
@@ -147,20 +127,15 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
     std::fill(site_e_grad, site_e_grad + (size_t) list.inum * width, 0.0);
     if (force_grad) std::fill(force_grad, force_grad + (size_t) list.n_atoms * 3 * width, 0.0);
     if (virial_grad) std::fill(virial_grad, virial_grad + 6 * width, 0.0);
-    // The columns of the last core are numbered by block, n3, n1, then n2. The backwards passes that carry them are
-    // numbered by block, n1, then pass, and a channel (l1, n1) of the last bond seeds contiguous passes.
-    // A column has a pass of its own, unless its block has fewer unit seeds (one per m1) than columns per n1.
-    // A column of such a unit block combines the unit passes of its n1.
-    // The last core has one real term, and the last bond has no imaginary part.
     struct LastBlock {
         int first_column, first_pass, first_unit_coef;
         bool unit;
     };
     std::vector<LastBlock> last_blocks;
-    std::vector<int> column_coeffs;                  // coefficient of each column within the core
-    std::vector<int> column_pass;                    // pass of each column, or -1 for a column of a unit block
-    std::vector<std::pair<int, int>> entry_passes;   // [first, end) of the passes that an entry of the last bond seeds, by its offset in the bond
-    std::vector<double> unit_coefs;                  // seed of each column of a unit block on the unit pass of each m1
+    std::vector<int> column_coeffs;
+    std::vector<int> column_pass;
+    std::vector<std::pair<int, int>> entry_passes;
+    std::vector<double> unit_coefs;
     int pass_count = 0;
     if (!nonlinear) {
         const CovariantShape& left = bond_shapes[last];
@@ -238,7 +213,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
             atom_input_vals[0] = 1.0;
             atom_bond_vals[bond_offsets[0]] = 1.0;
 
-            // Neighbors within the cutoff: harmonics, radial basis and input vector
             for (int jj = 0; jj < jnum; jj++) {
                 const int j = nbrs[jj];
                 const int jtype = list.types[j];
@@ -259,7 +233,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                 double* ylm = neighbor_harmonics.data() + (size_t) valid_count * harmonic_count;
                 std::copy(harmonics.vals.begin(), harmonics.vals.end(), ylm);
 
-                // Values for the force pass, in the neighbor_cache layout
                 double* cache = neighbor_cache + (size_t) valid_count * cache_stride;
                 double* ylm_grads = cache + 1 + harmonic_count;
                 double* mixed = ylm_grads + 3 * harmonic_count;
@@ -290,7 +263,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                 valid_count++;
             }
 
-            // Tensor train, forwards
             for (int c = 0; c < core_count; c++) {
                 const CovariantShape& left = bond_shapes[c];
                 const CovariantShape& right = bond_shapes[c + 1];
@@ -303,7 +275,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                         const int m1_stride = n3_count * n2_count;
                         double* block_products = atom_core_products.data() + t.products_offset + block.products_offset;
 
-                        // The block contracted with the left bond, once per m1
                         for (int m1 = -block.l1; m1 <= block.l1; m1++) {
                             const double* pu = u + left.index(block.l1, m1);
                             double* products = block_products + (m1 + block.l1) * m1_stride;
@@ -340,7 +311,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                 for (int v = 0; v < input_shape.size; v++) lane_input_vals[(size_t) v * A + a] = atom_input_vals[v];
                 for (size_t q = 0; q < atom_core_products.size(); q++) lane_core_products[q * A + a] = atom_core_products[q];
 
-                // Last-core columns: their site energies, their derivatives with respect to the input, and the seeds of the passes
                 double* core_ders = row + core_columns[last];
                 for (size_t b = 0; b < cores[last].blocks.size(); b++) {
                     const CoreBlock& block = cores[last].blocks[b];
@@ -377,7 +347,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                 continue;
             }
 
-            // Backpropagation, with the core columns
             for (int c = core_count - 1; c >= 0; c--) {
                 const CovariantShape& left = bond_shapes[c];
                 const CovariantShape& right = bond_shapes[c + 1];
@@ -394,7 +363,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                         const int m1_count = 2 * block.l1 + 1;
                         const double* block_products = atom_core_products.data() + t.products_offset + block.products_offset;
 
-                        // Derivatives of the input, and derivatives of the products summed per m1
                         std::fill(atom_core_product_ders.begin(), atom_core_product_ders.begin() + m1_count * m1_stride, 0.0);
                         for (int e = block.w_begin; e < block.w_end; e++) {
                             const WignerEntry& w = wigner[e];
@@ -412,7 +380,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                             }
                         }
 
-                        // Derivatives of the left bond and of the core, once per m1
                         for (int m1 = -block.l1; m1 <= block.l1; m1++) {
                             const int iu = left.index(block.l1, m1);
                             const double* product_ders = atom_core_product_ders.data() + (m1 + block.l1) * m1_stride;
@@ -435,7 +402,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
 
             row[species_columns + itype] = 1.0;
 
-            // Radial and species-pair coefficients
             for (int jj = 0; jj < valid_count; jj++) {
                 const int pair = itype * species_count + list.types[cached_j[jj]];
                 const double* ylm = neighbor_harmonics.data() + (size_t) jj * harmonic_count;
@@ -448,7 +414,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                     double* pair_ders = row + species_pair_columns[l] + pair * rank_s;
                     double* radial_ders = row + radial_columns[l];
                     for (int n = 0; n < rank_r; n++) {
-                        // dE_i/db_n, the derivative with respect to the value of the channel
                         double value_der = 0;
                         for (int m = -l; m <= l; m++)
                             value_der += ylm[l * l + l + m] * atom_input_energy_ders[input_shape.index(l, m) + shift + n];
@@ -471,8 +436,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
             const CovariantShape& last_bond = bond_shapes[last];
             const CovariantShape& energy_bond = bond_shapes[core_count];
 
-            // Backpropagation of the passes through the other cores.
-            // An entry of the last bond carries only the passes it seeds; the other bonds carry all passes.
             for (int c = last - 1; c >= 0; c--) {
                 const CovariantShape& left = bond_shapes[c];
                 const CovariantShape& right = bond_shapes[c + 1];
@@ -491,7 +454,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                         const int m1_count = 2 * block.l1 + 1;
                         const double* block_products = lane_core_products.data() + (size_t) (t.products_offset + block.products_offset) * A;
 
-                        // Derivatives of the input, and derivatives of the products summed per m1, which carry the passes of channel (l3, n3)
                         for (int n3 = 0; n3 < n3_count; n3++) {
                             const auto [p_begin, p_end] = passes_of(out + right.index(block.l3, -block.l3) + n3);
                             for (int m1 = 0; m1 < m1_count; m1++)
@@ -525,12 +487,10 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                             }
                         }
 
-                        // Derivatives of the left bond, once per m1
                         for (int m1 = -block.l1; m1 <= block.l1; m1++) {
                             const int iu = in + left.index(block.l1, m1);
                             const double* product_ders = product_pass_ders.data() + (size_t) (m1 + block.l1) * m1_stride * pass_count * A;
                             for (int n3 = 0; n3 < n3_count; n3++) {
-                                // Passes of channel (l3, n3), the same for every m3
                                 const auto [p_begin, p_end] = passes_of(out + right.index(block.l3, -block.l3) + n3);
                                 for (int n2 = 0; n2 < n2_count; n2++) {
                                     const double* d = product_ders + (size_t) (n3 * n2_count + n2) * pass_count * A;
@@ -553,7 +513,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                 select_atom_cache(a);
                 for (size_t q = 0; q < input_column_ders.size(); q++) input_column_ders[q] = lane_column_ders[q * A + a];
 
-                // Derivative of each column with respect to the input, from its own pass or from its seeds on the unit passes of its n1
                 for (size_t b = 0; b < cores[last].blocks.size(); b++) {
                     const CoreBlock& block = cores[last].blocks[b];
                     const LastBlock& lb = last_blocks[b];
@@ -573,7 +532,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                             }
                 }
 
-                // Forces and virial of each column, from its derivatives with respect to the input vector
                 if (forces)
                     for (int jj = 0; jj < valid_count; jj++) {
                         const int j = cached_j[jj];
@@ -585,7 +543,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                         const double* mixed = ylm_grads + 3 * harmonic_count;
                         const double* mixed_ders = mixed + mixed_size;
 
-                        // Angular part (3) and radial part of dE_k/dr_ij per column
                         std::fill(column_pair_ders.begin(), column_pair_ders.end(), 0.0);
                         double* angular = column_pair_ders.data();
                         double* radial_force = angular + 3 * column_count;
@@ -610,7 +567,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                             }
                         }
 
-                        // dE_k / dr_ij, with r_ij = r_j - r_i, tallied into the forces and virial of the columns
                         for (int a = 0; a < 3; a++)
                             for (int k = 0; k < column_count; k++) angular[a * column_count + k] = inv_dist * (angular[a * column_count + k] + radial_force[k] * r[a]);
                         const double* temp_force[3] = {angular, angular + column_count, angular + 2 * column_count};
@@ -624,7 +580,7 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
                                 }
                             }
                         if (virial_grad) {
-                            static constexpr int VIRIAL_PAIRS[6][2] = {{0, 0}, {1, 1}, {2, 2}, {0, 1}, {0, 2}, {1, 2}};    // xx yy zz xy xz yz
+                            static constexpr int VIRIAL_PAIRS[6][2] = {{0, 0}, {1, 1}, {2, 2}, {0, 1}, {0, 2}, {1, 2}};
                             for (int v = 0; v < 6; v++) {
                                 double* pv = virial_grad + (size_t) v * width + core_columns[last];
                                 const double ra = r[VIRIAL_PAIRS[v][0]];
@@ -638,7 +594,6 @@ void ETN::eval_grad_lanes(const NeighList& list, double* site_e_grad, double* fo
     }
 }
 
-// Runs the linear path in chunks of jacobian_chunk atoms when the structure has that many, else one atom at a time.
 void ETN::eval_grad(const NeighList& list, double* site_e_grad, double* force_grad, double* virial_grad, bool nonlinear) {
     if (!nonlinear && list.inum >= jacobian_chunk)
         eval_grad_lanes<jacobian_chunk>(list, site_e_grad, force_grad, virial_grad, nonlinear);
@@ -646,289 +601,345 @@ void ETN::eval_grad(const NeighList& list, double* site_e_grad, double* force_gr
         eval_grad_lanes<1>(list, site_e_grad, force_grad, virial_grad, nonlinear);
 }
 
-/* ----------------------------------------------------------------------
-   The loss of site i is a E_i + sum_j w_j . dE_i/dr_ij, with a = dL/dE,
-   w_j = dL/dF_i - dL/dF_j - S r_ij and S[b][a] = dL/dvirial_ab, where
-   virial_ab sums -r_a f_b over the pairs. The forward pass carries the
-   tangent of each entry of the input and bond vectors, its derivative
-   along w, beside its value. In the backwards pass, the adjoints of the
-   tangents are the energy derivatives input_energy_ders and
-   bond_energy_ders, and the adjoints of the values pick up the tangents
-   through the cores. The tangent of a harmonic is grad Y . w / |r|, and
-   the tangent of the distance is w . r / |r|. The central atoms go in
-   chunks, and the gradient of a core coefficient sums over the atoms of
-   the chunk.
-------------------------------------------------------------------------- */
-void ETN::eval_loss_grad(const NeighList& list, double dloss_denergy, const double* dloss_dforces, const double* dloss_dvirial, double* loss_grad) {
+static void dloss_dvirial_matrix(const double* dloss_dvirial, double (&S)[3][3]) {
+    for (auto& row : S) std::fill(row, row + 3, 0.0);
+    if (!dloss_dvirial) return;
+    S[0][0] = dloss_dvirial[0];
+    S[1][1] = dloss_dvirial[1];
+    S[2][2] = dloss_dvirial[2];
+    S[1][0] = dloss_dvirial[3];
+    S[2][0] = dloss_dvirial[4];
+    S[2][1] = dloss_dvirial[5];
+}
+
+void ETN::prepare_loss_grad(const NeighList& list) {
     const int l_count = (int) species_ranks.size();
-    const int core_count = get_core_count();
-    const int harmonic_count = l_count * l_count;
-    const double a = dloss_denergy;
-
-    // dL/dvirial as the matrix S[b][a] = dL/dvirial_ab
-    double S[3][3] = {};
-    if (dloss_dvirial) {
-        S[0][0] = dloss_dvirial[0];
-        S[1][1] = dloss_dvirial[1];
-        S[2][2] = dloss_dvirial[2];
-        S[1][0] = dloss_dvirial[3];
-        S[2][0] = dloss_dvirial[4];
-        S[2][1] = dloss_dvirial[5];
-    }
-
-    input_tangents.resize(input_shape.size);
-    bond_tangents.resize(bonds_size);
     input_adjoints.resize(input_shape.size);
     bond_adjoints.resize(bonds_size);
-    core_product_tangents.resize(core_products.size());
     core_product_adjoints.resize(core_product_ders.size());
     radial_mixing_grad.resize(l_count);
     for (int l = 0; l < l_count; l++) radial_mixing_grad[l].assign(radial_mixing[l].size(), 0.0);
 
     grow_chunk_cache(list);
-    grow_neighbor_rows(chunk_size * atom_cache_size);
+}
+
+void ETN::eval_loss_grad(const NeighList& list, double dloss_denergy, const double* dloss_dforces, const double* dloss_dvirial, double* loss_grad) {
+    double S[3][3];
+    dloss_dvirial_matrix(dloss_dvirial, S);
+    prepare_loss_grad(list);
 
     int nbr_offset = 0;
-
     for (int ii_begin = 0; ii_begin < list.inum; ii_begin += chunk_size) {
         const int ii_end = std::min(ii_begin + chunk_size, list.inum);
+        loss_grad_chunk_forwards(list, ii_begin, ii_end, nbr_offset, dloss_dforces, S, chunk_pass);
+        loss_grad_chunk_backwards(list, ii_begin, ii_end, chunk_pass, dloss_denergy, {}, loss_grad);
+        for (int ii = ii_begin; ii < ii_end; ii++) nbr_offset += list.numneigh[ii];
+    }
 
-        for (std::vector<Lanes>* lanes : {&input_vals, &input_tangents, &bond_vals, &bond_tangents, &input_energy_ders, &input_adjoints, &bond_energy_ders, &bond_adjoints})
-            std::fill(lanes->begin(), lanes->end(), Lanes());
-        input_vals[0] = 1.0;
-        bond_vals[bond_offsets[0]] = 1.0;
+    add_radial_mixing_grad(loss_grad);
+}
 
-        // Neighbors within the cutoff: input vector, its tangent and radial basis
-        for (int ii = ii_begin; ii < ii_end; ii++) {
-            int valid_count = 0;
-            const int i = list.ilist[ii];
-            const int itype = list.types[i];
-            const int jnum = list.numneigh[ii];
-            const int* nbrs = list.firstneigh + nbr_offset;
-            const double* dr = list.displacements + nbr_offset * 3;
-            nbr_offset += jnum;
+void ETN::eval_loss_grad_forwards(const NeighList& list, const double* dloss_dforces, const double* dloss_dvirial, ForwardsPass& pass) {
+    double S[3][3];
+    dloss_dvirial_matrix(dloss_dvirial, S);
+    prepare_loss_grad(list);
+    pass.chunks.resize((list.inum + chunk_size - 1) / chunk_size);
 
-            select_atom_cache(ii - ii_begin);
-            calc_neighbor_rows(jnum, dr);
-            const size_t first_row = (size_t) (ii - ii_begin) * atom_cache_size;
+    int nbr_offset = 0;
+    for (int ii_begin = 0; ii_begin < list.inum; ii_begin += chunk_size) {
+        const int ii_end = std::min(ii_begin + chunk_size, list.inum);
+        loss_grad_chunk_forwards(list, ii_begin, ii_end, nbr_offset, dloss_dforces, S, pass.chunks[ii_begin / chunk_size]);
+        for (int ii = ii_begin; ii < ii_end; ii++) nbr_offset += list.numneigh[ii];
+    }
+}
 
-            for (int jj = 0; jj < jnum; jj++) {
-                const int j = nbrs[jj];
-                const int jtype = list.types[j];
-                const double r[3] = {dr[jj * 3 + 0], dr[jj * 3 + 1], dr[jj * 3 + 2]};
-                const double rsq = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+void ETN::eval_loss_grad_backwards(const NeighList& list, const ForwardsPass& pass, double dloss_denergy, const std::vector<const double*>& dloss_dsite_tensors, double* loss_grad) {
+    prepare_loss_grad(list);
+    for (int ii_begin = 0; ii_begin < list.inum; ii_begin += chunk_size) {
+        const int ii_end = std::min(ii_begin + chunk_size, list.inum);
+        loss_grad_chunk_backwards(list, ii_begin, ii_end, pass.chunks[ii_begin / chunk_size], dloss_denergy, dloss_dsite_tensors, loss_grad);
+    }
+    add_radial_mixing_grad(loss_grad);
+}
 
-                if (rsq > max_cutoff_sq) continue;
-                cached_j[valid_count] = j;
-                valid_dr[valid_count] = {r[0], r[1], r[2]};
+void ETN::eval_site_tensors(const NeighList& list, const ForwardsPass& pass, int h, double* site_tensors_out) const {
+    const TensorHead& head = tensor_heads[h];
+    std::fill(site_tensors_out, site_tensors_out + (size_t) list.n_atoms * head.size, 0.0);
+    for (int ii = 0; ii < list.inum; ii++) {
+        const int i = list.ilist[ii];
+        const double* w = head.coeffs.data() + (size_t) list.types[i] * head.channel_count;
+        for (int k = 0; k < head.size; k++) {
+            double sum = 0;
+            for (int n = 0; n < head.ranks[k]; n++) sum += w[head.columns[k] + n] * pass.bond_val(ii, head.entries[k] + n);
+            site_tensors_out[(size_t) i * head.size + k] = sum;
+        }
+    }
+}
 
-                const size_t row = first_row + valid_count;
-                const double dist = std::sqrt(rsq);
-                const double inv_dist = 1.0 / dist;
-                radial_basis->select_row(valid_count);
-                double* basis_vals = neighbor_radial_vals.data() + row * radial_basis_size;
-                double* basis_ders = neighbor_radial_ders.data() + row * radial_basis_size;
-                std::copy(radial_basis->radial_basis_vals.begin(), radial_basis->radial_basis_vals.end(), basis_vals);
-                std::copy(radial_basis->radial_basis_ders.begin(), radial_basis->radial_basis_ders.end(), basis_ders);
-                harmonics.select_row(valid_count);
-                double* ylm = neighbor_harmonics.data() + row * harmonic_count;
-                std::copy(harmonics.vals.begin(), harmonics.vals.end(), ylm);
+void ETN::loss_grad_chunk_forwards(const NeighList& list, int ii_begin, int ii_end, int nbr_offset, const double* dloss_dforces, const double (&S)[3][3], ForwardsPass::Chunk& chunk) {
+    const int l_count = (int) species_ranks.size();
+    const int core_count = get_core_count();
+    const int harmonic_count = l_count * l_count;
 
-                // Loss weight w of this displacement, and the tangents of the harmonics and of the distance along w
-                double w[3] = {0.0, 0.0, 0.0};
-                if (dloss_dforces)
-                    for (int d = 0; d < 3; d++) w[d] = dloss_dforces[i * 3 + d] - dloss_dforces[j * 3 + d];
-                for (int d = 0; d < 3; d++) w[d] -= S[d][0] * r[0] + S[d][1] * r[1] + S[d][2] * r[2];
-                const double dist_tangent = (w[0] * r[0] + w[1] * r[1] + w[2] * r[2]) * inv_dist;
-                neighbor_dist_tangents[row] = dist_tangent;
-                double* ylm_tangents = neighbor_harmonic_tangents.data() + row * harmonic_count;
-                for (int index = 0; index < harmonic_count; index++) {
-                    const double* g = harmonics.grads.data() + index * 3;
-                    ylm_tangents[index] = (g[0] * w[0] + g[1] * w[1] + g[2] * w[2]) * inv_dist;
-                }
+    const size_t rows = (size_t) chunk_size * atom_cache_size;
+    chunk.input_vals.assign(input_shape.size, Lanes());
+    chunk.input_tangents.assign(input_shape.size, Lanes());
+    chunk.bond_vals.assign(bonds_size, Lanes());
+    chunk.bond_tangents.assign(bonds_size, Lanes());
+    chunk.core_products.resize(core_products.size());
+    chunk.core_product_tangents.resize(core_products.size());
+    chunk.neighbor_harmonics.resize(rows * harmonic_count);
+    chunk.neighbor_radial_vals.resize(rows * radial_basis_size);
+    chunk.neighbor_radial_ders.resize(rows * radial_basis_size);
+    chunk.neighbor_harmonic_tangents.resize(rows * harmonic_count);
+    chunk.neighbor_dist_tangents.resize(rows);
+    chunk.cached_j.resize(rows);
+    chunk.input_vals[0] = 1.0;
+    chunk.bond_vals[bond_offsets[0]] = 1.0;
 
-                for (int l = 0; l < l_count; l++) {
-                    const int n_rad = radial_func_counts[l], rank_r = radial_ranks[l];
-                    const double* s = radial_mixing[l].data() + (size_t) (itype * species_count + jtype) * n_rad * rank_r;
-                    const int shift = l == 0 ? 1 : 0;
-                    for (int n = 0; n < rank_r; n++) {
-                        double val = 0, der = 0;
-                        for (int np = 0; np < n_rad; np++) {
-                            val += basis_vals[np] * s[np * rank_r + n];
-                            der += basis_ders[np] * s[np * rank_r + n];
-                        }
-                        for (int m = -l; m <= l; m++) {
-                            const int index = l * l + l + m;
-                            const int k = input_shape.index(l, m) + shift + n;
-                            input_vals[k][ii - ii_begin] += ylm[index] * val;
-                            input_tangents[k][ii - ii_begin] += ylm_tangents[index] * val + ylm[index] * dist_tangent * der;
-                        }
-                    }
-                }
-                valid_count++;
+    for (int ii = ii_begin; ii < ii_end; ii++) {
+        int valid_count = 0;
+        const int i = list.ilist[ii];
+        const int itype = list.types[i];
+        const int jnum = list.numneigh[ii];
+        const int* nbrs = list.firstneigh + nbr_offset;
+        const double* dr = list.displacements + nbr_offset * 3;
+        nbr_offset += jnum;
+
+        calc_neighbor_rows(jnum, dr);
+        const size_t first_row = (size_t) (ii - ii_begin) * atom_cache_size;
+
+        for (int jj = 0; jj < jnum; jj++) {
+            const int j = nbrs[jj];
+            const int jtype = list.types[j];
+            const double r[3] = {dr[jj * 3 + 0], dr[jj * 3 + 1], dr[jj * 3 + 2]};
+            const double rsq = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+
+            if (rsq > max_cutoff_sq) continue;
+            const size_t row = first_row + valid_count;
+            chunk.cached_j[row] = j;
+            const double dist = std::sqrt(rsq);
+            const double inv_dist = 1.0 / dist;
+            radial_basis->select_row(valid_count);
+            double* basis_vals = chunk.neighbor_radial_vals.data() + row * radial_basis_size;
+            double* basis_ders = chunk.neighbor_radial_ders.data() + row * radial_basis_size;
+            std::copy(radial_basis->radial_basis_vals.begin(), radial_basis->radial_basis_vals.end(), basis_vals);
+            std::copy(radial_basis->radial_basis_ders.begin(), radial_basis->radial_basis_ders.end(), basis_ders);
+            harmonics.select_row(valid_count);
+            double* ylm = chunk.neighbor_harmonics.data() + row * harmonic_count;
+            std::copy(harmonics.vals.begin(), harmonics.vals.end(), ylm);
+
+            double w[3] = {0.0, 0.0, 0.0};
+            if (dloss_dforces)
+                for (int d = 0; d < 3; d++) w[d] = dloss_dforces[i * 3 + d] - dloss_dforces[j * 3 + d];
+            for (int d = 0; d < 3; d++) w[d] -= S[d][0] * r[0] + S[d][1] * r[1] + S[d][2] * r[2];
+            const double dist_tangent = (w[0] * r[0] + w[1] * r[1] + w[2] * r[2]) * inv_dist;
+            chunk.neighbor_dist_tangents[row] = dist_tangent;
+            double* ylm_tangents = chunk.neighbor_harmonic_tangents.data() + row * harmonic_count;
+            for (int index = 0; index < harmonic_count; index++) {
+                const double* g = harmonics.grads.data() + index * 3;
+                ylm_tangents[index] = (g[0] * w[0] + g[1] * w[1] + g[2] * w[2]) * inv_dist;
             }
-            cached_counts[ii - ii_begin] = valid_count;
-        }
 
-        // Tensor train, forwards: values and tangents
-        for (int c = 0; c < core_count; c++) {
-            const CovariantShape& left = bond_shapes[c];
-            const CovariantShape& right = bond_shapes[c + 1];
-            for (const CoreTerm& t : core_terms[c]) {
-                const Core& core = t.imaginary ? cores_im[c] : cores[c];
-                const int in = bond_offsets[c] + t.in_part * left.size;
-                const int out = bond_offsets[c + 1] + t.out_part * right.size;
-                for (const CoreBlock& block : core.blocks) {
-                    const int n1_count = left.ranks[block.l1], n2_count = input_shape.ranks[block.l2], n3_count = right.ranks[block.l3];
-                    const int m1_stride = n3_count * n2_count;
-                    Lanes* block_products = core_products.data() + t.products_offset + block.products_offset;
-                    Lanes* block_product_tangents = core_product_tangents.data() + t.products_offset + block.products_offset;
-
-                    // The block contracted with the left bond and its tangent, once per m1
-                    for (int m1 = -block.l1; m1 <= block.l1; m1++) {
-                        const int iu = in + left.index(block.l1, m1);
-                        Lanes* products = block_products + (m1 + block.l1) * m1_stride;
-                        Lanes* product_tangents = block_product_tangents + (m1 + block.l1) * m1_stride;
-                        for (int n3 = 0; n3 < n3_count; n3++)
-                            for (int n2 = 0; n2 < n2_count; n2++) {
-                                const double* c2 = core.coeffs.data() + block.base + n3 * block.stride3 + n2 * block.stride2;
-                                Lanes prod, prod_tangent;
-                                for (int n1 = 0; n1 < n1_count; n1++) {
-                                    prod += c2[n1] * bond_vals[iu + n1];
-                                    prod_tangent += c2[n1] * bond_tangents[iu + n1];
-                                }
-                                products[n3 * n2_count + n2] = prod;
-                                product_tangents[n3 * n2_count + n2] = prod_tangent;
-                            }
+            for (int l = 0; l < l_count; l++) {
+                const int n_rad = radial_func_counts[l], rank_r = radial_ranks[l];
+                const double* s = radial_mixing[l].data() + (size_t) (itype * species_count + jtype) * n_rad * rank_r;
+                const int shift = l == 0 ? 1 : 0;
+                for (int n = 0; n < rank_r; n++) {
+                    double val = 0, der = 0;
+                    for (int np = 0; np < n_rad; np++) {
+                        val += basis_vals[np] * s[np * rank_r + n];
+                        der += basis_ders[np] * s[np * rank_r + n];
                     }
-
-                    for (int e = block.w_begin; e < block.w_end; e++) {
-                        const WignerEntry& w = wigner[e];
-                        const int iv = input_shape.index(block.l2, w.m2), io = out + right.index(block.l3, w.m3);
-                        const Lanes* products = block_products + (w.m1 + block.l1) * m1_stride;
-                        const Lanes* product_tangents = block_product_tangents + (w.m1 + block.l1) * m1_stride;
-                        for (int n3 = 0; n3 < n3_count; n3++) {
-                            Lanes sum, sum_tangent;
-                            for (int n2 = 0; n2 < n2_count; n2++) {
-                                sum += products[n3 * n2_count + n2] * input_vals[iv + n2];
-                                sum_tangent += product_tangents[n3 * n2_count + n2] * input_vals[iv + n2];
-                                sum_tangent += products[n3 * n2_count + n2] * input_tangents[iv + n2];
-                            }
-                            bond_vals[io + n3] += w.w * sum;
-                            bond_tangents[io + n3] += w.w * sum_tangent;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Backpropagation of values and tangents, seeded on the atoms of the chunk
-        for (int ii = ii_begin; ii < ii_end; ii++) {
-            bond_energy_ders[bond_offsets[core_count]][ii - ii_begin] = 1.0;
-            bond_adjoints[bond_offsets[core_count]][ii - ii_begin] = a;
-        }
-        for (int c = core_count - 1; c >= 0; c--) {
-            const CovariantShape& left = bond_shapes[c];
-            const CovariantShape& right = bond_shapes[c + 1];
-            for (const CoreTerm& t : core_terms[c]) {
-                const Core& core = t.imaginary ? cores_im[c] : cores[c];
-                const int in = bond_offsets[c] + t.in_part * left.size;
-                const int out = bond_offsets[c + 1] + t.out_part * right.size;
-                double* core_grad = loss_grad + (t.imaginary ? core_im_columns[c] : core_columns[c]);
-                for (const CoreBlock& block : core.blocks) {
-                    const int n1_count = left.ranks[block.l1], n2_count = input_shape.ranks[block.l2], n3_count = right.ranks[block.l3];
-                    const int m1_stride = n3_count * n2_count;
-                    const int m1_count = 2 * block.l1 + 1;
-                    const Lanes* block_products = core_products.data() + t.products_offset + block.products_offset;
-                    const Lanes* block_product_tangents = core_product_tangents.data() + t.products_offset + block.products_offset;
-
-                    // Derivatives and adjoints of the input, and those of the products summed per m1
-                    std::fill(core_product_ders.begin(), core_product_ders.begin() + m1_count * m1_stride, Lanes());
-                    std::fill(core_product_adjoints.begin(), core_product_adjoints.begin() + m1_count * m1_stride, Lanes());
-                    for (int e = block.w_begin; e < block.w_end; e++) {
-                        const WignerEntry& w = wigner[e];
-                        const int iv = input_shape.index(block.l2, w.m2), io = out + right.index(block.l3, w.m3);
-                        const Lanes* products = block_products + (w.m1 + block.l1) * m1_stride;
-                        const Lanes* product_tangents = block_product_tangents + (w.m1 + block.l1) * m1_stride;
-                        Lanes* product_ders = core_product_ders.data() + (w.m1 + block.l1) * m1_stride;
-                        Lanes* product_adjoints = core_product_adjoints.data() + (w.m1 + block.l1) * m1_stride;
-                        for (int n3 = 0; n3 < n3_count; n3++) {
-                            const Lanes G = w.w * bond_energy_ders[io + n3];
-                            const Lanes A = w.w * bond_adjoints[io + n3];
-                            for (int n2 = 0; n2 < n2_count; n2++) {
-                                const int k = n3 * n2_count + n2;
-                                input_energy_ders[iv + n2] += G * products[k];
-                                input_adjoints[iv + n2] += A * products[k];
-                                input_adjoints[iv + n2] += G * product_tangents[k];
-                                product_ders[k] += G * input_vals[iv + n2];
-                                product_adjoints[k] += A * input_vals[iv + n2];
-                                product_adjoints[k] += G * input_tangents[iv + n2];
-                            }
-                        }
-                    }
-
-                    // Derivatives and adjoints of the left bond, and the core gradient summed over the atoms of the chunk, once per m1
-                    for (int m1 = -block.l1; m1 <= block.l1; m1++) {
-                        const int iu = in + left.index(block.l1, m1);
-                        const Lanes* product_ders = core_product_ders.data() + (m1 + block.l1) * m1_stride;
-                        const Lanes* product_adjoints = core_product_adjoints.data() + (m1 + block.l1) * m1_stride;
-                        for (int n3 = 0; n3 < n3_count; n3++)
-                            for (int n2 = 0; n2 < n2_count; n2++) {
-                                const Lanes& Gv = product_ders[n3 * n2_count + n2];
-                                const Lanes& Av = product_adjoints[n3 * n2_count + n2];
-                                const int c2_offset = block.base + n3 * block.stride3 + n2 * block.stride2;
-                                const double* c2 = core.coeffs.data() + c2_offset;
-                                double* c2_grad = core_grad + c2_offset;
-                                for (int n1 = 0; n1 < n1_count; n1++) {
-                                    bond_energy_ders[iu + n1] += Gv * c2[n1];
-                                    bond_adjoints[iu + n1] += Av * c2[n1];
-                                    c2_grad[n1] += sum_of_products(Av, bond_vals[iu + n1]) + sum_of_products(Gv, bond_tangents[iu + n1]);
-                                }
-                            }
+                    for (int m = -l; m <= l; m++) {
+                        const int index = l * l + l + m;
+                        const int k = input_shape.index(l, m) + shift + n;
+                        chunk.input_vals[k][ii - ii_begin] += ylm[index] * val;
+                        chunk.input_tangents[k][ii - ii_begin] += ylm_tangents[index] * val + ylm[index] * dist_tangent * der;
                     }
                 }
             }
+            valid_count++;
         }
+        chunk.cached_counts[ii - ii_begin] = valid_count;
+    }
 
-        for (int ii = ii_begin; ii < ii_end; ii++) {
-            const int itype = list.types[list.ilist[ii]];
-            const int valid_count = cached_counts[ii - ii_begin];
+    for (int c = 0; c < core_count; c++) {
+        const CovariantShape& left = bond_shapes[c];
+        const CovariantShape& right = bond_shapes[c + 1];
+        for (const CoreTerm& t : core_terms[c]) {
+            const Core& core = t.imaginary ? cores_im[c] : cores[c];
+            const int in = bond_offsets[c] + t.in_part * left.size;
+            const int out = bond_offsets[c + 1] + t.out_part * right.size;
+            for (const CoreBlock& block : core.blocks) {
+                const int n1_count = left.ranks[block.l1], n2_count = input_shape.ranks[block.l2], n3_count = right.ranks[block.l3];
+                const int m1_stride = n3_count * n2_count;
+                Lanes* block_products = chunk.core_products.data() + t.products_offset + block.products_offset;
+                Lanes* block_product_tangents = chunk.core_product_tangents.data() + t.products_offset + block.products_offset;
 
-            select_atom_cache(ii - ii_begin);
-            const size_t first_row = (size_t) (ii - ii_begin) * atom_cache_size;
-
-            loss_grad[species_columns + itype] += a;
-
-            // Radial mixing of each species pair
-            for (int jj = 0; jj < valid_count; jj++) {
-                const size_t row = first_row + jj;
-                const int pair = itype * species_count + list.types[cached_j[jj]];
-                const double* ylm = neighbor_harmonics.data() + row * harmonic_count;
-                const double* ylm_tangents = neighbor_harmonic_tangents.data() + row * harmonic_count;
-                const double dist_tangent = neighbor_dist_tangents[row];
-                const double* basis_vals = neighbor_radial_vals.data() + row * radial_basis_size;
-                const double* basis_ders = neighbor_radial_ders.data() + row * radial_basis_size;
-                for (int l = 0; l < l_count; l++) {
-                    const int n_rad = radial_func_counts[l], rank_r = radial_ranks[l];
-                    const int shift = l == 0 ? 1 : 0;
-                    double* mixing_grad = radial_mixing_grad[l].data() + (size_t) pair * n_rad * rank_r;
-                    for (int n = 0; n < rank_r; n++) {
-                        double value_adjoint = 0.0, der_adjoint = 0.0;
-                        for (int m = -l; m <= l; m++) {
-                            const int index = l * l + l + m;
-                            const int k = input_shape.index(l, m) + shift + n;
-                            value_adjoint += ylm[index] * input_adjoints[k][ii - ii_begin] + ylm_tangents[index] * input_energy_ders[k][ii - ii_begin];
-                            der_adjoint += ylm[index] * input_energy_ders[k][ii - ii_begin];
+                for (int m1 = -block.l1; m1 <= block.l1; m1++) {
+                    const int iu = in + left.index(block.l1, m1);
+                    Lanes* products = block_products + (m1 + block.l1) * m1_stride;
+                    Lanes* product_tangents = block_product_tangents + (m1 + block.l1) * m1_stride;
+                    for (int n3 = 0; n3 < n3_count; n3++)
+                        for (int n2 = 0; n2 < n2_count; n2++) {
+                            const double* c2 = core.coeffs.data() + block.base + n3 * block.stride3 + n2 * block.stride2;
+                            Lanes prod, prod_tangent;
+                            for (int n1 = 0; n1 < n1_count; n1++) {
+                                prod += c2[n1] * chunk.bond_vals[iu + n1];
+                                prod_tangent += c2[n1] * chunk.bond_tangents[iu + n1];
+                            }
+                            products[n3 * n2_count + n2] = prod;
+                            product_tangents[n3 * n2_count + n2] = prod_tangent;
                         }
-                        der_adjoint *= dist_tangent;
-                        for (int np = 0; np < n_rad; np++) mixing_grad[np * rank_r + n] += value_adjoint * basis_vals[np] + der_adjoint * basis_ders[np];
+                }
+
+                for (int e = block.w_begin; e < block.w_end; e++) {
+                    const WignerEntry& w = wigner[e];
+                    const int iv = input_shape.index(block.l2, w.m2), io = out + right.index(block.l3, w.m3);
+                    const Lanes* products = block_products + (w.m1 + block.l1) * m1_stride;
+                    const Lanes* product_tangents = block_product_tangents + (w.m1 + block.l1) * m1_stride;
+                    for (int n3 = 0; n3 < n3_count; n3++) {
+                        Lanes sum, sum_tangent;
+                        for (int n2 = 0; n2 < n2_count; n2++) {
+                            sum += products[n3 * n2_count + n2] * chunk.input_vals[iv + n2];
+                            sum_tangent += product_tangents[n3 * n2_count + n2] * chunk.input_vals[iv + n2];
+                            sum_tangent += products[n3 * n2_count + n2] * chunk.input_tangents[iv + n2];
+                        }
+                        chunk.bond_vals[io + n3] += w.w * sum;
+                        chunk.bond_tangents[io + n3] += w.w * sum_tangent;
                     }
                 }
             }
         }
     }
+}
 
-    // Radial and species-pair coefficients, from S_l = A_l B_l
+void ETN::loss_grad_chunk_backwards(const NeighList& list, int ii_begin, int ii_end, const ForwardsPass::Chunk& chunk, double dloss_denergy, const std::vector<const double*>& dloss_dsite_tensors, double* loss_grad) {
+    const int l_count = (int) species_ranks.size();
+    const int core_count = get_core_count();
+    const int harmonic_count = l_count * l_count;
+    const double a = dloss_denergy;
+
+    for (std::vector<Lanes>* lanes : {&input_energy_ders, &input_adjoints, &bond_energy_ders, &bond_adjoints})
+        std::fill(lanes->begin(), lanes->end(), Lanes());
+
+    for (int ii = ii_begin; ii < ii_end; ii++) {
+        bond_energy_ders[bond_offsets[core_count]][ii - ii_begin] = 1.0;
+        bond_adjoints[bond_offsets[core_count]][ii - ii_begin] = a;
+    }
+
+    for (size_t h = 0; h < dloss_dsite_tensors.size(); h++) {
+        if (!dloss_dsite_tensors[h]) continue;
+        const TensorHead& head = tensor_heads[h];
+        for (int ii = ii_begin; ii < ii_end; ii++) {
+            const int i = list.ilist[ii];
+            const double* w = head.coeffs.data() + (size_t) list.types[i] * head.channel_count;
+            const double* seed = dloss_dsite_tensors[h] + (size_t) i * head.size;
+            for (int k = 0; k < head.size; k++)
+                for (int n = 0; n < head.ranks[k]; n++) bond_adjoints[head.entries[k] + n][ii - ii_begin] += seed[k] * w[head.columns[k] + n];
+        }
+    }
+
+    for (int c = core_count - 1; c >= 0; c--) {
+        const CovariantShape& left = bond_shapes[c];
+        const CovariantShape& right = bond_shapes[c + 1];
+        for (const CoreTerm& t : core_terms[c]) {
+            const Core& core = t.imaginary ? cores_im[c] : cores[c];
+            const int in = bond_offsets[c] + t.in_part * left.size;
+            const int out = bond_offsets[c + 1] + t.out_part * right.size;
+            double* core_grad = loss_grad + (t.imaginary ? core_im_columns[c] : core_columns[c]);
+            for (const CoreBlock& block : core.blocks) {
+                const int n1_count = left.ranks[block.l1], n2_count = input_shape.ranks[block.l2], n3_count = right.ranks[block.l3];
+                const int m1_stride = n3_count * n2_count;
+                const int m1_count = 2 * block.l1 + 1;
+                const Lanes* block_products = chunk.core_products.data() + t.products_offset + block.products_offset;
+                const Lanes* block_product_tangents = chunk.core_product_tangents.data() + t.products_offset + block.products_offset;
+
+                std::fill(core_product_ders.begin(), core_product_ders.begin() + m1_count * m1_stride, Lanes());
+                std::fill(core_product_adjoints.begin(), core_product_adjoints.begin() + m1_count * m1_stride, Lanes());
+                for (int e = block.w_begin; e < block.w_end; e++) {
+                    const WignerEntry& w = wigner[e];
+                    const int iv = input_shape.index(block.l2, w.m2), io = out + right.index(block.l3, w.m3);
+                    const Lanes* products = block_products + (w.m1 + block.l1) * m1_stride;
+                    const Lanes* product_tangents = block_product_tangents + (w.m1 + block.l1) * m1_stride;
+                    Lanes* product_ders = core_product_ders.data() + (w.m1 + block.l1) * m1_stride;
+                    Lanes* product_adjoints = core_product_adjoints.data() + (w.m1 + block.l1) * m1_stride;
+                    for (int n3 = 0; n3 < n3_count; n3++) {
+                        const Lanes G = w.w * bond_energy_ders[io + n3];
+                        const Lanes A = w.w * bond_adjoints[io + n3];
+                        for (int n2 = 0; n2 < n2_count; n2++) {
+                            const int k = n3 * n2_count + n2;
+                            input_energy_ders[iv + n2] += G * products[k];
+                            input_adjoints[iv + n2] += A * products[k];
+                            input_adjoints[iv + n2] += G * product_tangents[k];
+                            product_ders[k] += G * chunk.input_vals[iv + n2];
+                            product_adjoints[k] += A * chunk.input_vals[iv + n2];
+                            product_adjoints[k] += G * chunk.input_tangents[iv + n2];
+                        }
+                    }
+                }
+
+                for (int m1 = -block.l1; m1 <= block.l1; m1++) {
+                    const int iu = in + left.index(block.l1, m1);
+                    const Lanes* product_ders = core_product_ders.data() + (m1 + block.l1) * m1_stride;
+                    const Lanes* product_adjoints = core_product_adjoints.data() + (m1 + block.l1) * m1_stride;
+                    for (int n3 = 0; n3 < n3_count; n3++)
+                        for (int n2 = 0; n2 < n2_count; n2++) {
+                            const Lanes& Gv = product_ders[n3 * n2_count + n2];
+                            const Lanes& Av = product_adjoints[n3 * n2_count + n2];
+                            const int c2_offset = block.base + n3 * block.stride3 + n2 * block.stride2;
+                            const double* c2 = core.coeffs.data() + c2_offset;
+                            double* c2_grad = core_grad + c2_offset;
+                            for (int n1 = 0; n1 < n1_count; n1++) {
+                                bond_energy_ders[iu + n1] += Gv * c2[n1];
+                                bond_adjoints[iu + n1] += Av * c2[n1];
+                                c2_grad[n1] += sum_of_products(Av, chunk.bond_vals[iu + n1]) + sum_of_products(Gv, chunk.bond_tangents[iu + n1]);
+                            }
+                        }
+                }
+            }
+        }
+    }
+
+    for (int ii = ii_begin; ii < ii_end; ii++) {
+        const int itype = list.types[list.ilist[ii]];
+        const int valid_count = chunk.cached_counts[ii - ii_begin];
+
+        const size_t first_row = (size_t) (ii - ii_begin) * atom_cache_size;
+
+        loss_grad[species_columns + itype] += a;
+
+        for (int jj = 0; jj < valid_count; jj++) {
+            const size_t row = first_row + jj;
+            const int pair = itype * species_count + list.types[chunk.cached_j[row]];
+            const double* ylm = chunk.neighbor_harmonics.data() + row * harmonic_count;
+            const double* ylm_tangents = chunk.neighbor_harmonic_tangents.data() + row * harmonic_count;
+            const double dist_tangent = chunk.neighbor_dist_tangents[row];
+            const double* basis_vals = chunk.neighbor_radial_vals.data() + row * radial_basis_size;
+            const double* basis_ders = chunk.neighbor_radial_ders.data() + row * radial_basis_size;
+            for (int l = 0; l < l_count; l++) {
+                const int n_rad = radial_func_counts[l], rank_r = radial_ranks[l];
+                const int shift = l == 0 ? 1 : 0;
+                double* mixing_grad = radial_mixing_grad[l].data() + (size_t) pair * n_rad * rank_r;
+                for (int n = 0; n < rank_r; n++) {
+                    double value_adjoint = 0.0, der_adjoint = 0.0;
+                    for (int m = -l; m <= l; m++) {
+                        const int index = l * l + l + m;
+                        const int k = input_shape.index(l, m) + shift + n;
+                        value_adjoint += ylm[index] * input_adjoints[k][ii - ii_begin] + ylm_tangents[index] * input_energy_ders[k][ii - ii_begin];
+                        der_adjoint += ylm[index] * input_energy_ders[k][ii - ii_begin];
+                    }
+                    der_adjoint *= dist_tangent;
+                    for (int np = 0; np < n_rad; np++) mixing_grad[np * rank_r + n] += value_adjoint * basis_vals[np] + der_adjoint * basis_ders[np];
+                }
+            }
+        }
+    }
+}
+
+void ETN::add_radial_mixing_grad(double* loss_grad) const {
+    const int l_count = (int) species_ranks.size();
     for (int l = 0; l < l_count; l++) {
         const int rank_s = species_ranks[l], n_rad = radial_func_counts[l], rank_r = radial_ranks[l];
         const double* radial = radial_basis_coeffs[l].data();

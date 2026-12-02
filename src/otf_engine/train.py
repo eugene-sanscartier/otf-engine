@@ -15,6 +15,7 @@ Options:
     --al_mode            selection weights when the potential has no #MVS_v1.1 block
 
 The potential may be untrained. It gains the species of the training set that it lacks.
+An ETN fits its tensor heads after the energy, on the targets that the training set stores under their names.
 """
 
 from __future__ import annotations
@@ -93,7 +94,8 @@ def train(potential_path: str, training_set: list, save_path: str, options: dict
     if species and rank == 0: logger.info("species indices: " + ", ".join(f"{index}={element}" for index, element in enumerate(species)))
 
     cutoff = template.get_max_cutoff()
-    structures = (FitStructure(training_set[i], cutoff, i + 1, species) for i in range(rank, len(training_set), size))
+    tensor_names = [head.name for head in template.get_tensor_heads()] if hasattr(template, "get_tensor_heads") else []
+    structures = (FitStructure(training_set[i], cutoff, i + 1, species, tensor_names) for i in range(rank, len(training_set), size))
     options = {key: str(value) for key, value in (options or {}).items()}
     if species: options.setdefault("species", ",".join(species))
     potential = fit(potential_path, structures, options, checkpoint=lambda potential: potential.write(save_path), ranks=ranks, comm=comm)

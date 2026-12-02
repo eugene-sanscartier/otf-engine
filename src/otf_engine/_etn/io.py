@@ -29,6 +29,9 @@ def write_etn(potential, path):
         stream.write("bond_ranks\n")
         for ranks in potential.get_bond_ranks():
             stream.write("\t{" + format_ints(ranks) + "}\n")
+        heads = potential.get_tensor_heads()
+        for head in heads:
+            stream.write(f"tensor_head = {head.name}, bond = {head.bond}, ls = {{" + format_ints(head.ls) + "}\n")
 
         if not potential.is_trained():
             return
@@ -47,3 +50,7 @@ def write_etn(potential, path):
             for i in range(1, core_count - 1):
                 stream.write("\t{" + format_floats(potential.get_core_coeffs(i, imaginary=True)) + "}\n")
         stream.write("species_coeffs = {" + format_floats(potential.get_species_coeffs()) + "}\n")
+        if heads:
+            stream.write("tensor_head_coeffs\n")
+            for head in heads:
+                stream.write("\t{" + format_floats(head.coeffs.ravel()) + "}\n")

@@ -18,7 +18,6 @@
 ETNFit::ETNFit(ETN& potential, std::vector<FitStructure> structures, const ETNFitOptions& options, Comm& comm, std::ostream* log, std::function<void()> checkpoint)
     : Fit(potential, std::move(structures), options, comm, log, std::move(checkpoint)) {}
 
-/* ---------------------------------------------------------------------- */
 void ETNFit::add_species() {
     const int old_spec = potential.get_species_count();
     const int new_spec = training_species_count();
@@ -43,13 +42,12 @@ void ETNFit::add_species() {
     load_coeffs();
 }
 
-/* ---------------------------------------------------------------------- */
 void ETNFit::fit_species_energies() {
     const int S = potential.get_species_count();
     const int first = (int) coeffs.size() - S;
     potential.set_coeffs(coeffs.data());
 
-    std::vector<double> local(S * S + S, 0.0), total(S * S + S);    // [counts counts^T | counts residual]
+    std::vector<double> local(S * S + S, 0.0), total(S * S + S);
     for (const FitStructure& s : structures) {
         if (!s.has_energy) continue;
         potential.compute(s.list());
@@ -76,16 +74,199 @@ void ETNFit::fit_species_energies() {
     log_event(log, "init", "species energies %s", text.str().c_str());
 }
 
-/* ---------------------------------------------------------------------- */
+void ETNFit::check_tensor_targets() {
+    const std::vector<TensorHead>& heads = potential.get_tensor_heads();
+    std::vector<int> local(heads.size(), 0), total(heads.size(), 0);
+    for (size_t h = 0; h < heads.size(); h++)
+        for (const FitStructure& s : structures) {
+            const auto found = s.tensors.find(heads[h].name);
+            if (found == s.tensors.end()) continue;
+            const TensorTarget& target = found->second;
+            if (target.values.size() != (size_t) (target.per_atom ? s.n_atoms() : 1) * heads[h].size) local[h]++;
+        }
+    comm.allreduce(local.data(), total.data(), (int) heads.size(), ReduceOp::sum);
+    for (size_t h = 0; h < heads.size(); h++)
+        if (total[h] > 0)
+            throw std::runtime_error("tensor head " + heads[h].name + ": " + std::to_string(total[h]) + " targets do not have " + std::to_string(heads[h].size) + " components per structure or per atom");
+}
+
+void ETNFit::add_tensor_equations(int h, const FitStructure& s, const ETN::ForwardsPass& pass, double* sums) const {
+    const TensorHead& head = potential.get_tensor_heads()[h];
+    const int S = potential.get_species_count();
+    const int P = S * head.channel_count;
+    const TensorTarget& target = s.tensors.at(head.name);
+    const NeighList list = s.list();
+    double* A = sums;
+    double* b = A + (size_t) P * P;
+    std::vector<double> row(P);
+    std::vector<int> nonzero;
+
+    auto add_row = [&](double y) {
+        for (int p : nonzero) {
+            for (int q : nonzero) A[(size_t) p * P + q] += row[p] * row[q];
+            b[p] += row[p] * y;
+        }
+        b[P] += y * y;
+        b[P + 1] += 1;
+    };
+
+    for (int k = 0; k < head.size; k++) {
+        if (target.per_atom) {
+            for (int ii = 0; ii < list.inum; ii++) {
+                const int i = list.ilist[ii];
+                const int first = list.types[i] * head.channel_count + head.columns[k];
+                nonzero.clear();
+                for (int n = 0; n < head.ranks[k]; n++) {
+                    row[first + n] = pass.bond_val(ii, head.entries[k] + n);
+                    nonzero.push_back(first + n);
+                }
+                add_row(target.values[(size_t) i * head.size + k]);
+            }
+        } else {
+            std::fill(row.begin(), row.end(), 0.0);
+            nonzero.clear();
+            for (int ii = 0; ii < list.inum; ii++) {
+                const int first = list.types[list.ilist[ii]] * head.channel_count + head.columns[k];
+                for (int n = 0; n < head.ranks[k]; n++) row[first + n] += pass.bond_val(ii, head.entries[k] + n);
+            }
+            for (int species = 0; species < S; species++)
+                for (int n = 0; n < head.ranks[k]; n++) nonzero.push_back(species * head.channel_count + head.columns[k] + n);
+            add_row(target.values[k]);
+        }
+    }
+}
+
+std::vector<std::vector<double>> ETNFit::solve_tensor_heads(const std::function<const ETN::ForwardsPass&(size_t)>& pass_of) {
+    const std::vector<TensorHead>& heads = potential.get_tensor_heads();
+    const int S = potential.get_species_count();
+    std::vector<std::vector<double>> local(heads.size()), total(heads.size());
+    for (size_t h = 0; h < heads.size(); h++) {
+        const int P = S * heads[h].channel_count;
+        local[h].assign((size_t) P * P + P + 2, 0.0);
+        total[h].resize(local[h].size());
+    }
+
+    for (size_t index = 0; index < structures.size(); index++) {
+        const FitStructure& s = structures[index];
+        bool has_target = false;
+        for (const TensorHead& head : heads) has_target = has_target || s.tensors.count(head.name);
+        if (!has_target) continue;
+        const ETN::ForwardsPass& pass = pass_of(index);
+        for (size_t h = 0; h < heads.size(); h++)
+            if (s.tensors.count(heads[h].name)) add_tensor_equations((int) h, s, pass, local[h].data());
+    }
+
+    tensor_ridges.resize(heads.size());
+    for (size_t h = 0; h < heads.size(); h++) {
+        const int P = S * heads[h].channel_count;
+        comm.allreduce(local[h].data(), total[h].data(), (int) total[h].size(), ReduceOp::sum);
+        if (total[h][(size_t) P * P + P + 1] == 0) continue;
+
+        Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> matrix(total[h].data(), P, P);
+        Eigen::Map<const Eigen::VectorXd> vector(total[h].data() + (size_t) P * P, P);
+        std::vector<double>& ridges = tensor_ridges[h];
+        if (ridges.empty())
+            for (int p = 0; p < P; p++) ridges.push_back(options.tensor_ridge * std::max(1.0, matrix(p, p)));
+        Eigen::MatrixXd regularized = matrix;
+        for (int p = 0; p < P; p++) regularized(p, p) += ridges[p];
+        const Eigen::VectorXd solution = regularized.ldlt().solve(vector);
+        potential.set_tensor_head_coeffs((int) h, solution.data());
+    }
+    return total;
+}
+
+void ETNFit::fit_tensor_heads() {
+    const std::vector<TensorHead>& heads = potential.get_tensor_heads();
+    const int S = potential.get_species_count();
+    std::vector<std::vector<double>> before;
+    for (const TensorHead& head : heads) before.push_back(head.coeffs);
+
+    ETN::ForwardsPass pass;
+    tensor_ridges.clear();
+    const std::vector<std::vector<double>> total = solve_tensor_heads([&](size_t index) -> const ETN::ForwardsPass& {
+        potential.eval_loss_grad_forwards(structures[index].list(), nullptr, nullptr, pass);
+        return pass;
+    });
+
+    for (size_t h = 0; h < heads.size(); h++) {
+        const TensorHead& head = heads[h];
+        const int P = S * head.channel_count;
+        const double yy = total[h][(size_t) P * P + P], count = total[h][(size_t) P * P + P + 1];
+        if (count == 0) {
+            log_event(log, "tensor", "%s, no target, coefficients kept", head.name.c_str());
+            continue;
+        }
+
+        Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> matrix(total[h].data(), P, P);
+        Eigen::Map<const Eigen::VectorXd> vector(total[h].data() + (size_t) P * P, P);
+        auto rmse = [&](const double* coeffs) {
+            const Eigen::Map<const Eigen::VectorXd> w(coeffs, P);
+            return std::sqrt(std::max(0.0, (w.dot(matrix * w) - 2 * w.dot(vector) + yy) / count));
+        };
+        std::ostringstream ls;
+        for (size_t k = 0; k < head.ls.size(); k++) ls << (k > 0 ? " " : "") << head.ls[k];
+        log_event(log, "tensor", "%s, bond %d, ls %s, %d targets, rmse %.4e before, %.4e after, tensor_ridge %g", head.name.c_str(), head.bond, ls.str().c_str(), (int) count, rmse(before[h].data()), rmse(head.coeffs.data()), options.tensor_ridge);
+    }
+}
+
+double ETNFit::tensor_loss_grad(std::vector<double>& grad) {
+    solve_tensor_heads([&](size_t index) -> const ETN::ForwardsPass& { return forwards_passes[index]; });
+    const std::vector<TensorHead>& heads = potential.get_tensor_heads();
+    const double weight = options.tensor_weight;
+    std::vector<std::vector<double>> site_tensors(heads.size()), seeds(heads.size());
+    std::vector<const double*> seed_pointers(heads.size());
+    double loss = 0.0;
+
+    for (size_t index = 0; index < structures.size(); index++) {
+        const FitStructure& s = structures[index];
+        const NeighList list = s.list();
+        for (size_t h = 0; h < heads.size(); h++) {
+            seed_pointers[h] = nullptr;
+            const auto found = s.tensors.find(heads[h].name);
+            if (found == s.tensors.end()) continue;
+            const TensorTarget& target = found->second;
+            const int size = heads[h].size;
+            site_tensors[h].resize((size_t) list.n_atoms * size);
+            potential.eval_site_tensors(list, forwards_passes[index], (int) h, site_tensors[h].data());
+            seeds[h].assign((size_t) list.n_atoms * size, 0.0);
+
+            if (target.per_atom)
+                for (int ii = 0; ii < list.inum; ii++)
+                    for (int k = 0; k < size; k++) {
+                        const size_t e = (size_t) list.ilist[ii] * size + k;
+                        const double diff = site_tensors[h][e] - target.values[e];
+                        loss += weight * diff * diff;
+                        seeds[h][e] = 2 * weight * diff;
+                    }
+            else
+                for (int k = 0; k < size; k++) {
+                    double sum = 0.0;
+                    for (int ii = 0; ii < list.inum; ii++) sum += site_tensors[h][(size_t) list.ilist[ii] * size + k];
+                    const double diff = sum - target.values[k];
+                    loss += weight * diff * diff;
+                    for (int ii = 0; ii < list.inum; ii++) seeds[h][(size_t) list.ilist[ii] * size + k] = 2 * weight * diff;
+                }
+            seed_pointers[h] = seeds[h].data();
+        }
+        potential.eval_loss_grad_backwards(list, forwards_passes[index], dloss_denergies[index], seed_pointers, grad.data());
+    }
+
+    if (rank == 0)
+        for (size_t h = 0; h < heads.size(); h++)
+            for (size_t p = 0; p < tensor_ridges[h].size(); p++) loss += weight * tensor_ridges[h][p] * heads[h].coeffs[p] * heads[h].coeffs[p];
+    return loss;
+}
+
 void ETNFit::run() {
     const auto start = std::chrono::steady_clock::now();
     comm.barrier();
     log_header("ETN");
+    check_tensor_targets();
 
     add_species();
     log_event(log, "coefficients", "%zu", coeffs.size());
     if (options.varpro && options.varpro_fraction < 1.0) draw_varpro_subset(0);
-    log_errors("before training");    // the potential as given, before update_min_dist moves its radial basis
+    log_errors("before training");
     update_min_dist();
 
     if (options.init_random && !potential.is_trained()) {
@@ -100,7 +281,6 @@ void ETNFit::run() {
     }
     if (options.init_species && !potential.is_trained()) fit_species_energies();
 
-    // The pre-training keeps tolerance and rescale, and takes the defaults of the other options
     if (!options.skip_preinit) {
         log_event(log, "phase", "pre-training, iteration_limit 75");
         ETNFitOptions pretraining;
@@ -111,28 +291,27 @@ void ETNFit::run() {
         fit_nonlinear(pretraining);
     }
     log_event(log, "phase", "main, iteration_limit %d", options.iteration_limit);
-    if (options.reg_at_main) ridge.clear();
+    if (options.reg_at_main) {
+        ridge.clear();
+        tensor_ridges.clear();
+    }
     fit_nonlinear(options);
 
     potential.set_coeffs(coeffs.data());
     potential.set_trained(true);
     log_errors("after training");
+    fit_tensor_heads();
     log_fit_time(start);
     comm.barrier();
 }
 
-/* ----------------------------------------------------------------------
-   Rank 0 steps BFGS on the loss and gradient reduced onto it. At the top
-   of each loop, it broadcasts the coefficients with the step count and the
-   stop and rescale flags.
-------------------------------------------------------------------------- */
 void ETNFit::fit_nonlinear(const ETNFitOptions& o) {
     const auto start = std::chrono::steady_clock::now();
     const int n = (int) coeffs.size();
-    std::vector<double> loss_data(4 + n);    // [loss | energy, force and stress terms | gradient], reduced onto rank 0
+    std::vector<double> loss_data(5 + n);
     std::vector<double> grad(n), bfgs_g(n);
 
-    std::vector<double> shared(3 + n, 0.0);    // [step | stop | rescale | coefficients], broadcast from rank 0
+    std::vector<double> shared(3 + n, 0.0);
     double& num_iter = shared[0];
     double& break_flag = shared[1];
     double& rescale_flag = shared[2];
@@ -152,14 +331,13 @@ void ETNFit::fit_nonlinear(const ETNFitOptions& o) {
 
     int num_func_eval = 0;
     double linf = 9e99;
-    double bfgs_f = 0.0, bfgs_terms[3] = {};
-    double kept_f = 0.0, kept_terms[3] = {};    // the loss at the point that BFGS keeps, where a stalled step returns
-    const char* inv_hess = "";                  // what the fit set the inverse Hessian to before the next step
+    double bfgs_f = 0.0, bfgs_terms[4] = {};
+    double kept_f = 0.0, kept_terms[4] = {};
+    const char* inv_hess = "";
     bool attempted_rescale = false;
     bool is_new_step = true;
     int convergence_check_delay = 0;
     const bool rescales = o.rescale && !options.varpro;
-    // varpro_redraw_every: the draw at each step of the main fit; the last draw holds over the last 20% of its steps
     const int redraw_every = &o == &options && options.varpro && options.varpro_fraction < 1.0 ? options.varpro_redraw_every : 0;
     auto varpro_draw_at = [&](int step) { return redraw_every > 0 ? std::min(step, (int) std::ceil(0.8 * o.iteration_limit) - 1) / redraw_every : 0; };
     int varpro_drawn = 0;
@@ -193,27 +371,25 @@ void ETNFit::fit_nonlinear(const ETNFitOptions& o) {
         }
         loss_data[0] = reduced_loss_grad(grad);
         for (int i : linear) grad[i] = 0.0;
-        std::copy(loss_terms, loss_terms + 3, loss_data.begin() + 1);
-        std::copy(grad.begin(), grad.end(), loss_data.begin() + 4);
-        std::vector<double> total(4 + n);
-        comm.reduce(loss_data.data(), total.data(), 4 + n, ReduceOp::sum, 0);
+        std::copy(loss_terms, loss_terms + 4, loss_data.begin() + 1);
+        std::copy(grad.begin(), grad.end(), loss_data.begin() + 5);
+        std::vector<double> total(5 + n);
+        comm.reduce(loss_data.data(), total.data(), 5 + n, ReduceOp::sum, 0);
         num_func_eval++;
         if (rank != 0) continue;
 
         const double inv_cfg_count = 1.0 / structure_count;
-        // Under varpro, BFGS minimises the loss plus the ridge, whose minimum over the linear coefficients solve_linear finds
         double ridge_term = 0.0;
         for (int a = 0; a < (int) linear.size(); a++) ridge_term += ridge[a] * coeffs[linear[a]] * coeffs[linear[a]];
         bfgs_f = (total[0] + ridge_term) * inv_cfg_count;
-        for (int k = 0; k < 3; k++) bfgs_terms[k] = total[1 + k] * inv_cfg_count;
-        for (int i = 0; i < n; i++) bfgs_g[i] = total[4 + i] * inv_cfg_count;
+        for (int k = 0; k < 4; k++) bfgs_terms[k] = total[1 + k] * inv_cfg_count;
+        for (int i = 0; i < n; i++) bfgs_g[i] = total[5 + i] * inv_cfg_count;
         step_losses_.back().push_back(bfgs_f);
         if (attempted_rescale || num_func_eval == 1) {
             kept_f = bfgs_f;
-            std::copy(bfgs_terms, bfgs_terms + 3, kept_terms);
+            std::copy(bfgs_terms, bfgs_terms + 4, kept_terms);
         }
 
-        // Under varpro, the first step moves the nonlinear coefficients by 1% of their norm
         if (options.varpro && num_func_eval == 1) {
             double x_norm = 0.0, g_norm = 0.0;
             for (int i = 0; i < n; i++)
@@ -236,10 +412,10 @@ void ETNFit::fit_nonlinear(const ETNFitOptions& o) {
         }
 
         if (!bfgs.in_linesearch() && !break_flag) {
-            if (num_iter == 0) log_step_header({false, false, true});    // after the rescaling of the first step
+            if (num_iter == 0) log_step_header({fits_tensors() ? "tensor" : nullptr, false, true});
             if (bfgs.alpha() != 0.0) {
                 kept_f = bfgs_f;
-                std::copy(bfgs_terms, bfgs_terms + 3, kept_terms);
+                std::copy(bfgs_terms, bfgs_terms + 4, kept_terms);
             }
             log_step((int) num_iter, kept_f, kept_terms, bfgs.alpha(), (int) step_losses_.back().size(), NAN, *bfgs.inv_hess_set() ? bfgs.inv_hess_set() : inv_hess);
             inv_hess = "";
@@ -253,8 +429,6 @@ void ETNFit::fit_nonlinear(const ETNFitOptions& o) {
                 convergence_check_delay = std::max(convergence_check_delay, 300);
             }
 
-            // A new varpro draw restarts the BFGS line search from this point on the new loss.
-            // Otherwise BFGS takes a normal step, unless this step rescales.
             if (varpro_draw_at((int) num_iter) != varpro_draw_at((int) num_iter - 1))
                 bfgs.set_x(bfgs.x().data(), n);
             else if (!rescales || !rescale_flag)
@@ -276,7 +450,6 @@ void ETNFit::fit_nonlinear(const ETNFitOptions& o) {
                 break_flag = 1;
                 log_event(log, "stop", "iteration_limit %d", o.iteration_limit);
             }
-            // Checked only between line searches
             if (num_func_eval > o.max_func_eval && !break_flag) {
                 break_flag = 1;
                 log_event(log, "stop", "max_func_eval %d", o.max_func_eval);
@@ -285,18 +458,12 @@ void ETNFit::fit_nonlinear(const ETNFitOptions& o) {
             save_checkpoint();
         }
 
-        // The fit drops the step that met a stopping rule
         if (!break_flag) std::copy(bfgs.x().begin(), bfgs.x().end(), shared.begin() + 3);
     }
     if (options.varpro) solve_linear();
     log_phase_time((int) shared[0], start);
 }
 
-/* ----------------------------------------------------------------------
-   Runs WolfeLineSearch from alpha = 0 along the coefficients x0, with the
-   sign that descends, on the loss summed over the structures. The search
-   stops after 20 trials or when alpha moves by less than 1e-5.
-------------------------------------------------------------------------- */
 void ETNFit::rescale() {
     const int n = (int) coeffs.size();
     const std::vector<double> x0 = coeffs;
@@ -344,19 +511,18 @@ void ETNFit::rescale() {
     log_event(log, "rescale", "alpha % .7e", sign * alpha_curr);
 }
 
-/* ----------------------------------------------------------------------
-   Sums over the structures of this rank the weighted squared residuals of
-   the energy, the virial (xx, yy, zz, yz, xz, xy, the last three doubled)
-   and the forces, in that order, and their gradient.
-------------------------------------------------------------------------- */
 double ETNFit::loss_grad(std::vector<double>& grad) {
-    static constexpr int STRESS_ORDER[6] = {0, 1, 2, 5, 4, 3};    // xx yy zz yz xz xy, as virial indices
+    static constexpr int STRESS_ORDER[6] = {0, 1, 2, 5, 4, 3};
     potential.set_coeffs(coeffs.data());
     std::fill(grad.begin(), grad.end(), 0.0);
-    std::fill(loss_terms, loss_terms + 3, 0.0);
+    std::fill(loss_terms, loss_terms + 4, 0.0);
     double loss = 0.0;
+    const bool tensors = fits_tensors();
+    if (tensors) {
+        forwards_passes.resize(structures.size());
+        dloss_denergies.resize(structures.size());
+    }
 
-    // If the last varpro solve built the columns at these coefficients, linear ones aside, the outputs are the columns times the linear coefficients
     std::vector<int> linear;
     bool from_rows = false;
     if (!linear_rows_at.empty() && linear_rows.size() == structures.size()) {
@@ -420,19 +586,21 @@ double ETNFit::loss_grad(std::vector<double>& grad) {
             }
 
         loss += structure_loss;
-        potential.eval_loss_grad(list, dloss_denergy, dloss_dforces.data(), dloss_dvirial, grad.data());
+        if (tensors) {
+            potential.eval_loss_grad_forwards(list, dloss_dforces.data(), dloss_dvirial, forwards_passes[index]);
+            dloss_denergies[index] = dloss_denergy;
+        } else {
+            potential.eval_loss_grad(list, dloss_denergy, dloss_dforces.data(), dloss_dvirial, grad.data());
+        }
+    }
+
+    if (tensors) {
+        loss_terms[3] = tensor_loss_grad(grad);
+        loss += loss_terms[3];
     }
     return loss;
 }
 
-/* ----------------------------------------------------------------------
-   Under varpro_fraction, x(theta) minimizes the loss over the fraction,
-   while the loss sums over all structures: dL/dx is nonzero. The path of
-   the gradient through the solve is -d/dtheta of sum w (J x - y) . J mu
-   over the fraction, at fixed x and mu = A^-1 dL/dx, where w are the
-   weights of the solve. The rows of each structure give J x - y and J mu,
-   and eval_loss_grad gives the derivative of each factor.
-------------------------------------------------------------------------- */
 double ETNFit::reduced_loss_grad(std::vector<double>& grad) {
     const bool subset = options.varpro && options.varpro_fraction < 1.0;
     if (options.varpro) solve_linear(subset);
@@ -441,7 +609,7 @@ double ETNFit::reduced_loss_grad(std::vector<double>& grad) {
 
     const std::vector<int> linear = linear_columns();
     const int m = (int) linear.size();
-    std::vector<double> local_slope(m), slope(m);    // dL/dx with the ridge
+    std::vector<double> local_slope(m), slope(m);
     for (int a = 0; a < m; a++) local_slope[a] = grad[linear[a]];
     comm.allreduce(local_slope.data(), slope.data(), m, ReduceOp::sum);
     for (int a = 0; a < m; a++) slope[a] += 2 * ridge[a] * coeffs[linear[a]];
@@ -452,7 +620,6 @@ double ETNFit::reduced_loss_grad(std::vector<double>& grad) {
 
     const double subset_scale = 1.0 / options.varpro_fraction;
     for (bool by_mu : {false, true}) {
-        // at x, seeded by J mu; at mu, seeded by J x - y
         potential.set_coeffs(by_mu ? at_mu.data() : coeffs.data());
         for (size_t index = 0; index < structures.size(); index++) {
             if (linear_rows[index].empty()) continue;
@@ -501,7 +668,6 @@ double ETNFit::objective(const std::vector<double>& at, std::vector<double>& gra
     return loss;
 }
 
-/* ---------------------------------------------------------------------- */
 double ETNFit::energy_weight(const FitStructure& s) const {
     return options.energy_weight;
 }
@@ -514,7 +680,6 @@ double ETNFit::virial_weight(const FitStructure& s, int k) const {
     return (k < 3 ? 1 : 2) * options.stress_weight;
 }
 
-/* ---------------------------------------------------------------------- */
 std::vector<int> ETNFit::linear_columns() const {
     const auto [begin, end] = core_block(potential.get_core_count() - 1, false);
     std::vector<int> columns;
@@ -545,7 +710,6 @@ std::pair<int, int> ETNFit::core_block(int i, bool imaginary) const {
     return blocks()[2 * l_count + (imaginary ? potential.get_core_count() : 0) + i];
 }
 
-/* ---------------------------------------------------------------------- */
 void ETNFit::solve_linear(bool subset) {
     const std::vector<int> columns = linear_columns();
     const int m = (int) columns.size();
@@ -553,8 +717,7 @@ void ETNFit::solve_linear(bool subset) {
     std::vector<double> site_energy_grad, force_grad, virial_grad(6 * (size_t) width);
     potential.set_coeffs(coeffs.data());
 
-    std::vector<double> local(m * m + m, 0.0), total(m * m + m);    // [J^T W J | J^T W y]
-    // Keeps the columns for loss_grad, with the coefficients they were built at
+    std::vector<double> local(m * m + m, 0.0), total(m * m + m);
     linear_rows.assign(structures.size(), {});
     linear_rows_at = coeffs;
     for (int k : columns) linear_rows_at[k] = 0.0;
@@ -564,7 +727,6 @@ void ETNFit::solve_linear(bool subset) {
         if (subset && !varpro_subset[index]) continue;
         const NeighList list = s.list();
         const int n3 = list.n_atoms * 3;
-        // rows: outputs of each column at a unit coefficient, energy, virial (6) and forces (n3), from one eval_grad
         std::vector<double> rows((size_t) m * (7 + n3), 0.0);
         site_energy_grad.resize((size_t) list.inum * width);
         force_grad.resize((size_t) n3 * width);

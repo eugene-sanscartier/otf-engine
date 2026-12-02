@@ -24,17 +24,15 @@
 #include <string>
 #include <vector>
 
-// The options of both fits, with their defaults.
 struct FitOptions {
     double energy_weight = 1.0;
     double force_weight = 0.01;
     double stress_weight = 0.001;
-    bool balance_species = true;         // weighs each force of species s by N / (k n_s), for N atoms of k species and n_s of species s
-    double varpro_fraction = 0.25;       // below 1, VarPro builds its system from this fraction of the structures, with weights divided by it
-    bool no_mindist_update = false;      // keeps min_dist; otherwise the fit sets it to 0.99 of the shortest training distance
-    std::vector<std::string> species;    // names of the species in the error tables
+    bool balance_species = true;
+    double varpro_fraction = 0.25;
+    bool no_mindist_update = false;
+    std::vector<std::string> species;
 
-    // Returns the options line of the log that gives the loss weights and balance_species.
     std::string loss_weights() const {
         std::ostringstream text;
         text << "energy_weight " << energy_weight << ", force_weight " << force_weight << ", stress_weight " << stress_weight << (balance_species ? ", balance_species" : "");
@@ -42,24 +40,19 @@ struct FitOptions {
     }
 };
 
-// Minimum average number of structures that varpro_fraction draws. Below it, the fit takes every structure.
 constexpr int VARPRO_MIN_DRAWN = 32;
 
-// Optional columns of the step lines of a phase: the MTP penalty, the loss after a linear fit, the inverse Hessian set.
 struct StepColumns {
-    bool penalty, linear, inv_hess;
+    const char* fourth_term = nullptr;
+    bool linear, inv_hess;
 };
 
-// A fit of PotentialT (MTP or ETN) with the options OptionsT.
 template <class PotentialT, class OptionsT>
 class Fit {
   public:
     using Potential = PotentialT;
     using Options = OptionsT;
 
-    // Sets up the fit of potential on the share of structures of this rank.
-    // log: the stream of the fit log, or null. checkpoint: saves the potential once it holds coeffs, or null.
-    // Throws on every rank together when no rank has a structure.
     Fit(Potential& potential, std::vector<FitStructure> structures, const Options& options, Comm& comm, std::ostream* log, std::function<void()> checkpoint)
         : potential(potential), structures(std::move(structures)), options(options), comm(comm), rank(comm.rank()), size(comm.size()), log(log), checkpoint(std::move(checkpoint)) {
         if (options.balance_species)
@@ -75,20 +68,17 @@ class Fit {
     }
 
   protected:
-    // Copies the coefficients of the potential into coeffs.
     void load_coeffs() {
         coeffs.resize(potential.coeff_count());
         potential.get_coeffs(coeffs.data());
     }
 
-    // Logs model (MTP, ETN), the structure and rank counts, and the options.
     void log_header(const char* model) {
         log_event(log, "fit", "%s, %d structures, %d ranks", model, structure_count, size);
         for (const std::string& line : options.summary())
             log_event(log, "options", "%s", line.c_str());
     }
 
-    // Logs the species old_spec .. new_spec - 1 that training adds to the potential.
     void log_added_species(int old_spec, int new_spec) {
         std::string added;
         for (int t = old_spec; t < new_spec; t++)
@@ -96,28 +86,23 @@ class Fit {
         if (new_spec > old_spec) log_event(log, "species", "added%s", added.c_str());
     }
 
-    // Sets the optional columns of the phase and logs the column names of log_step.
     void log_step_header(StepColumns phase_columns) {
         columns = phase_columns;
         if (!log) return;
         char line[200];
         int length = std::snprintf(line, sizeof line, "%5s  %-13s  %-14s  %-14s  %-14s", "step", "loss", "energy", "force", "stress");
-        if (columns.penalty) length += std::snprintf(line + length, sizeof line - length, "  %-14s", "penalty");
+        if (columns.fourth_term) length += std::snprintf(line + length, sizeof line - length, "  %-14s", columns.fourth_term);
         length += std::snprintf(line + length, sizeof line - length, "  %-8s  %6s", "alpha", "nalpha");
         if (columns.linear) length += std::snprintf(line + length, sizeof line - length, "  %-13s", "linear");
         if (columns.inv_hess) std::snprintf(line + length, sizeof line - length, "  %s", "inv_hess");
         *log << line << std::endl;
     }
 
-    // Logs an accepted step in the columns of the phase.
-    // terms: the energy, force, stress and penalty terms, each logged with its share of loss.
-    // alpha: the step length. nalpha: the loss evaluations. linear: the loss after a linear fit at the step, - if NaN.
-    // inv_hess: what BFGS set the inverse Hessian to in the step, - if empty.
     void log_step(int step, double loss, const double* terms, double alpha, int nalpha, double linear, const char* inv_hess) {
         if (!log) return;
         char line[200];
         int length = std::snprintf(line, sizeof line, "%5d  %.7e", step, loss);
-        for (int k = 0; k < (columns.penalty ? 4 : 3); k++)
+        for (int k = 0; k < (columns.fourth_term ? 4 : 3); k++)
             length += std::snprintf(line + length, sizeof line - length, "  %.1e (%3.0f%%)", terms[k], 100 * terms[k] / loss);
         length += std::snprintf(line + length, sizeof line - length, "  %.2e  %6d", alpha, nalpha);
         if (columns.linear) length += std::isnan(linear) ? std::snprintf(line + length, sizeof line - length, "  %-13s", "-") : std::snprintf(line + length, sizeof line - length, "  %.7e", linear);
@@ -125,22 +110,17 @@ class Fit {
         *log << line << std::endl;
     }
 
-    // Logs the time of a phase since start, its step count and its time per step.
     void log_phase_time(int steps, std::chrono::steady_clock::time_point start) {
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         log_event(log, "timing", "%.3g s @ %d steps, %.2g s / step", seconds, steps, seconds / std::max(steps, 1));
     }
 
-    // Logs the time of the whole fit since start.
     void log_fit_time(std::chrono::steady_clock::time_point start) {
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         log_event(log, "timing", "%.3g s for the fit", seconds);
     }
 
-    // Returns the species count of the training set over every rank. Throws on every rank together unless the species
-    // run from 0 to N-1, each present in the training set, and every species of a trained potential is present.
     int training_species_count() {
-        // [0] the species count, [1] minus the lowest species when it is negative
         int local[2] = {0, 0}, global[2] = {0, 0};
         for (const FitStructure& s : structures)
             for (int t : s.types) {
@@ -165,7 +145,6 @@ class Fit {
         return type_count;
     }
 
-    // Logs the errors of the potential at coeffs on the training set, under "errors: when", unless it is untrained.
     void log_errors(const std::string& when) {
         if (!potential.is_trained()) return;
         potential.set_coeffs(coeffs.data());
@@ -173,7 +152,6 @@ class Fit {
         if (log) *log << table;
     }
 
-    // Sets min_dist to 0.99 of the shortest distance in the training set, unless no_mindist_update.
     void update_min_dist() {
         double min_dist = 999;
         for (const FitStructure& s : structures)
@@ -191,8 +169,6 @@ class Fit {
         }
     }
 
-    // Draws each structure of this rank into varpro_subset with probability varpro_fraction, seeded by random_seed,
-    // draw and the structure number. Throws on every rank together when no rank draws a structure.
     void draw_varpro_subset(int draw) {
         varpro_subset.assign(structures.size(), false);
         int local = 0, total = 0;
@@ -207,7 +183,6 @@ class Fit {
             throw std::runtime_error("varpro_fraction " + std::to_string(options.varpro_fraction) + " draws no structure");
     }
 
-    // Sets the potential to coeffs and calls checkpoint, if this rank has one.
     void save_checkpoint() {
         if (!checkpoint) return;
         potential.set_coeffs(coeffs.data());
@@ -219,13 +194,13 @@ class Fit {
     Options options;
     Comm& comm;
     const int rank, size;
-    int structure_count = 0;    // over all ranks
+    int structure_count = 0;
     std::ostream* log;
     std::function<void()> checkpoint;
 
-    std::vector<double> coeffs;           // current coefficients, in the order of get_coeffs
+    std::vector<double> coeffs;
     StepColumns columns;
-    double loss_terms[3] = {};            // energy, force and stress terms of the last loss_grad on this rank
-    std::vector<double> dloss_dforces;    // per-structure scratch
-    std::vector<bool> varpro_subset;      // [structures.size()] whether each structure of this rank is in the draw
+    double loss_terms[4] = {};
+    std::vector<double> dloss_dforces;
+    std::vector<bool> varpro_subset;
 };

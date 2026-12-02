@@ -187,7 +187,7 @@ void MTPFit::fit_nonlinear(int max_iter) {
     comm.barrier();
     // linear fits, and the inverse Hessian resets they cause, run only without varpro, radial_only and bfgs_only
     const bool linear_fits = !options.radial_only && !options.bfgs_only && !options.varpro;
-    log_step_header({true, linear_fits, linear_fits});
+    log_step_header({"penalty", linear_fits, linear_fits});
 
     // BFGS steps the leading n coefficients: all of them, or the radial block
     const int n = options.radial_only || options.varpro ? n_radial : (int) coeffs.size();
@@ -313,7 +313,7 @@ void MTPFit::fit_nonlinear(int max_iter) {
 void MTPFit::fit_riemannian(int max_iter) {
     const auto start = std::chrono::steady_clock::now();
     comm.barrier();
-    log_step_header({true, !options.varpro, true});
+    log_step_header({"penalty", !options.varpro, true});
 
     // the coordinates stepped: the radial block, and the linear one without varpro
     const int n = options.varpro ? n_radial : (int) coeffs.size();

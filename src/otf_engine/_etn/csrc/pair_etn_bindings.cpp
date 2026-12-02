@@ -6,21 +6,48 @@
 #include "pair_etn.h"
 
 static py::dict compute(PairETN& self, const PyNeighbors& nb) {
-    return compute_results(self, nb);
+    py::dict result = compute_results(self, nb);
+    py::dict tensors, site_tensors;
+    for (int h = 0; h < (int) self.get_tensor_heads().size(); h++) {
+        const TensorHead& head = self.get_tensor_heads()[h];
+        tensors[py::str(head.name)] = to_array(self.get_tensors(h));
+        site_tensors[py::str(head.name)] = to_array(self.get_site_tensors(h), {nb.n_atoms(), head.size});
+    }
+    result["tensors"] = tensors;
+    result["site_tensors"] = site_tensors;
+    return result;
 }
 
 void bind_pair_etn(py::module_& m) {
-    auto cls = py::class_<PairETN, Pair>(m, "PairETN", "ETN potential: energy, forces and virial.");
+    py::class_<TensorHead>(m, "TensorHead", "A tensor head: the equivariant tensor that the real part of an intermediate bond gives with coefficients per species.")
+        .def_readonly("name", &TensorHead::name)
+        .def_readonly("bond", &TensorHead::bond)
+        .def_property_readonly("ls", [](const TensorHead& self) { return to_array(self.ls); })
+        .def_readonly("size", &TensorHead::size, "Output components, the sum of 2l + 1 over ls.")
+        .def_property_readonly("coeffs", [](const TensorHead& self) { return to_array(self.coeffs, {(py::ssize_t) (self.coeffs.size() / self.channel_count), self.channel_count}); },
+                               "ndarray float64 (species, channel_count), for each species the coefficients of each l of ls in order, n fastest.");
+
+    auto cls = py::class_<PairETN, Pair>(m, "PairETN", "ETN potential: energy, forces and virial, and the outputs of its tensor heads.");
     def_pair_etn_init(cls);
 
     def_neighbors(cls, "compute", &compute,
                   R"doc(
-Compute the energy, per-atom energies, forces and virial.
+Compute the energy, per-atom energies, forces and virial, and the outputs of the tensor heads.
 
 Returns:
     dict with "energy", "eatom" (n_atoms), "forces" (n_atoms, 3) and "virial" (6)
-    as xx, yy, zz, xy, xz, yz.
+    as xx, yy, zz, xy, xz, yz; "tensors", the output of each head by name summed over the
+    central atoms (size), and "site_tensors", the output of each head per atom (n_atoms, size).
+    The components run over the l of the head in order, and m = -l .. l within each l.
 )doc");
+
+    cls.def("get_tensor_heads", &PairETN::get_tensor_heads, py::return_value_policy::copy, "Return the tensor heads, a list of TensorHead.")
+        .def("set_tensor_head_coeffs",
+             [](PairETN& self, int h, DoubleArray arr) {
+                 check_length(arr, self.get_tensor_heads().at(h).coeffs.size(), "set_tensor_head_coeffs");
+                 self.set_tensor_head_coeffs(h, arr.data());
+             },
+             py::arg("h"), py::arg("coeffs"), "Set the coefficients of head h, (species, channel_count) as TensorHead.coeffs gives them.");
 
     cls.def("get_core_count", &PairETN::get_core_count)
         .def("get_species_ranks", [](const PairETN& self) { return to_array(self.get_species_ranks()); }, "Return the species rank per l, ndarray int32 (l_count).")

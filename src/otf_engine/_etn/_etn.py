@@ -2,7 +2,8 @@
 
 otf_engine._etn._etn_ext holds the classes, which derive from the Pair of _core_ext.
 
-    PairETN               energy, forces, virial (a Pair)
+    PairETN               energy, forces, virial and tensor head outputs (a Pair)
+    TensorHead            a tensor head of a PairETN
     PairETNExtrapolation  + extrapolation grades against an active set (a PairETN)
     ETN                   + input and bond vectors of each atom, derivatives of the site
                             energies and of a loss w.r.t. the coefficients
@@ -22,6 +23,7 @@ from .io import write_etn
 _ext = _import_module("._etn_ext", __package__)
 
 PairETN = _ext.PairETN
+TensorHead = _ext.TensorHead
 PairETNExtrapolation = _ext.PairETNExtrapolation
 ETN = _ext.ETN
 fit_etn = _ext.fit_etn
@@ -32,4 +34,4 @@ real_wigner_3j = _ext.real_wigner_3j
 PairETN.write = write_etn
 PairETN.fit = staticmethod(fit_etn)
 
-__all__ = ["PairETN", "PairETNExtrapolation", "ETN", "fit_etn", "real_harmonics", "wigner_3j", "real_wigner_3j"]
+__all__ = ["PairETN", "TensorHead", "PairETNExtrapolation", "ETN", "fit_etn", "real_harmonics", "wigner_3j", "real_wigner_3j"]

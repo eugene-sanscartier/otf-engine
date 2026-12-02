@@ -7,24 +7,29 @@
 #include "neigh_list.h"
 
 #include <algorithm>
+#include <map>
+#include <string>
 #include <vector>
 
-// Virial component of each entry of the symmetric 3x3 stress.
 constexpr int VIRIAL_INDEX[3][3] = {{0, 3, 4}, {3, 1, 5}, {4, 5, 2}};
 
-// A training structure: its neighbor list at the cutoff of the potential, and its reference values.
+struct TensorTarget {
+    bool per_atom = false;
+    std::vector<double> values;
+};
+
 struct FitStructure {
     std::vector<int> types, ilist, numneigh, firstneigh;
-    std::vector<double> displacements;    // [sum(numneigh) * 3]
+    std::vector<double> displacements;
 
     bool has_energy = false, has_forces = false, has_virial = false;
     double energy = 0.0;
-    std::vector<double> forces;    // [n_atoms * 3]
-    double virial[6] = {};         // xx,yy,zz,xy,xz,yz in eV
-    int number = 0;                // number of the structure in the error table
-    std::vector<double> species_factors;    // [species] force-weight factor of each species under balance_species
+    std::vector<double> forces;
+    double virial[6] = {};
+    std::map<std::string, TensorTarget> tensors;
+    int number = 0;
+    std::vector<double> species_factors;
 
-    // Sets species_factors: for N atoms of k species, n_s of them of species s, an atom of species s weighs N / (k n_s).
     void balance_species() {
         std::vector<int> counts;
         for (int i : ilist) {

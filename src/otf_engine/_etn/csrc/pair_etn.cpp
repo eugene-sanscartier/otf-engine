@@ -29,8 +29,9 @@ PairETN::PairETN(const std::string& filename) {
     PairETN::read_file(f);
 }
 
-PairETN::PairETN(std::vector<int> species_ranks, std::vector<int> radial_func_counts, std::vector<int> radial_ranks, std::vector<std::vector<int>> bond_ranks, int species_count, const std::string& radial_basis_type, double min_dist, double max_dist, int radial_basis_size) : Pair(species_count, radial_basis_type, min_dist, max_dist, radial_basis_size), species_ranks(std::move(species_ranks)), radial_func_counts(std::move(radial_func_counts)), radial_ranks(std::move(radial_ranks)), bond_ranks(std::move(bond_ranks)) {
+PairETN::PairETN(std::vector<int> species_ranks, std::vector<int> radial_func_counts, std::vector<int> radial_ranks, std::vector<std::vector<int>> bond_ranks, int species_count, const std::string& radial_basis_type, double min_dist, double max_dist, int radial_basis_size, const std::vector<TensorHeadDeclaration>& tensor_heads) : Pair(species_count, radial_basis_type, min_dist, max_dist, radial_basis_size), species_ranks(std::move(species_ranks)), radial_func_counts(std::move(radial_func_counts)), radial_ranks(std::move(radial_ranks)), bond_ranks(std::move(bond_ranks)) {
     prepare_cores();
+    for (const auto& [name, bond, ls] : tensor_heads) add_tensor_head(name, bond, ls);
     trained = false;
     reset_coeffs();
 }
@@ -46,6 +47,12 @@ void PairETN::compute(const NeighList& list) {
     eatom.assign(list.n_atoms, 0.0);
     forces.assign((size_t) list.n_atoms * 3, 0.0);
     virial.fill(0.0);
+    tensors.resize(tensor_heads.size());
+    site_tensors.resize(tensor_heads.size());
+    for (size_t h = 0; h < tensor_heads.size(); h++) {
+        tensors[h].assign(tensor_heads[h].size, 0.0);
+        site_tensors[h].assign((size_t) list.n_atoms * tensor_heads[h].size, 0.0);
+    }
 
     grow_chunk_cache(list);
 
@@ -71,7 +78,6 @@ void PairETN::compute(const NeighList& list) {
             select_atom_cache(ii - ii_begin);
             calc_neighbor_rows(jnum, dr);
 
-            // Input vector
             for (int jj = 0; jj < jnum; jj++) {
                 const int j = nbrs[jj];
                 const int jtype = list.types[j];
@@ -95,7 +101,6 @@ void PairETN::compute(const NeighList& list) {
                 const double* basis_ders = radial_basis->radial_basis_ders.data();
                 harmonics.copy_row(valid_count, ylm, ylm_grads);
 
-                // The radial channels of the species pair, and their products with the harmonics
                 for (int l = 0; l < l_count; l++) {
                     const int n_rad = radial_func_counts[l], rank_r = radial_ranks[l];
                     const double* s = radial_mixing[l].data() + (size_t) (itype * species_count + jtype) * n_rad * rank_r;
@@ -122,7 +127,6 @@ void PairETN::compute(const NeighList& list) {
             cached_counts[ii - ii_begin] = valid_count;
         }
 
-        // Tensor train, forwards
         for (int c = 0; c < core_count; c++) {
             const CovariantShape& left = bond_shapes[c];
             const CovariantShape& right = bond_shapes[c + 1];
@@ -135,7 +139,6 @@ void PairETN::compute(const NeighList& list) {
                     const int m1_stride = n3_count * n2_count;
                     Lanes* block_products = core_products.data() + t.products_offset + block.products_offset;
 
-                    // The block contracted with the left bond, once per m1
                     for (int m1 = -block.l1; m1 <= block.l1; m1++) {
                         const Lanes* pu = u + left.index(block.l1, m1);
                         Lanes* products = block_products + (m1 + block.l1) * m1_stride;
@@ -169,7 +172,21 @@ void PairETN::compute(const NeighList& list) {
             energy += nbh_energy;
         }
 
-        // Backpropagation
+        for (size_t h = 0; h < tensor_heads.size(); h++) {
+            const TensorHead& head = tensor_heads[h];
+            for (int ii = ii_begin; ii < ii_end; ii++) {
+                const int i = list.ilist[ii];
+                const double* w = head.coeffs.data() + (size_t) list.types[i] * head.channel_count;
+                double* out = site_tensors[h].data() + (size_t) i * head.size;
+                for (int k = 0; k < head.size; k++) {
+                    double sum = 0;
+                    for (int n = 0; n < head.ranks[k]; n++) sum += w[head.columns[k] + n] * bond_vals[head.entries[k] + n][ii - ii_begin];
+                    out[k] = sum;
+                    tensors[h][k] += sum;
+                }
+            }
+        }
+
         bond_energy_ders[bond_offsets[core_count]] = 1.0;
         for (int c = core_count - 1; c >= 0; c--) {
             const CovariantShape& left = bond_shapes[c];
@@ -185,7 +202,6 @@ void PairETN::compute(const NeighList& list) {
                     const int m1_count = 2 * block.l1 + 1;
                     const Lanes* block_products = core_products.data() + t.products_offset + block.products_offset;
 
-                    // Derivatives of the input, and derivatives of the products summed per m1
                     std::fill(core_product_ders.begin(), core_product_ders.begin() + m1_count * m1_stride, Lanes());
                     for (int e = block.w_begin; e < block.w_end; e++) {
                         const WignerEntry& w = wigner[e];
@@ -202,7 +218,6 @@ void PairETN::compute(const NeighList& list) {
                         }
                     }
 
-                    // Derivatives of the left bond, once per m1
                     for (int m1 = -block.l1; m1 <= block.l1; m1++) {
                         const int iu = left.index(block.l1, m1);
                         const Lanes* product_ders = core_product_ders.data() + (m1 + block.l1) * m1_stride;
@@ -223,7 +238,6 @@ void PairETN::compute(const NeighList& list) {
 
             select_atom_cache(ii - ii_begin);
 
-            // Forces from the derivatives of the input vector
             for (int jj = 0; jj < valid_count; jj++) {
                 const int j = cached_j[jj];
                 const double* r = valid_dr[jj].data();
@@ -254,7 +268,6 @@ void PairETN::compute(const NeighList& list) {
                     }
                 }
 
-                // dE_i / dr_ij, with r_ij = r_j - r_i
                 double temp_force[3];
                 for (int a = 0; a < 3; a++) temp_force[a] = inv_dist * (angular[a] + radial_force * r[a]);
 
@@ -266,12 +279,12 @@ void PairETN::compute(const NeighList& list) {
                 forces[j * 3 + 1] -= temp_force[1];
                 forces[j * 3 + 2] -= temp_force[2];
 
-                virial[0] -= r[0] * temp_force[0];    //xx
-                virial[1] -= r[1] * temp_force[1];    //yy
-                virial[2] -= r[2] * temp_force[2];    //zz
-                virial[3] -= r[0] * temp_force[1];    //xy
-                virial[4] -= r[0] * temp_force[2];    //xz
-                virial[5] -= r[1] * temp_force[2];    //yz
+                virial[0] -= r[0] * temp_force[0];
+                virial[1] -= r[1] * temp_force[1];
+                virial[2] -= r[2] * temp_force[2];
+                virial[3] -= r[0] * temp_force[1];
+                virial[4] -= r[0] * temp_force[2];
+                virial[5] -= r[1] * temp_force[2];
             }
         }
     }
@@ -320,6 +333,7 @@ void PairETN::set_species_count(int n) {
         species_pair_coeffs[l] = std::move(sized);
     }
     species_coeffs.resize(n, 0.0);
+    for (TensorHead& head : tensor_heads) head.coeffs.resize((size_t) n * head.channel_count, 0.0);
     species_count = n;
     prepare_columns();
     prepare_radial_mixing();
@@ -341,7 +355,6 @@ void PairETN::set_core_coeffs(int i, bool imaginary, const double* c) {
     std::copy(c, c + block.size(), block.begin());
 }
 
-// Parses the values that remain in ss.
 template <class T>
 static std::vector<T> parse_values(std::istringstream ss) {
     std::vector<T> values;
@@ -350,16 +363,13 @@ static std::vector<T> parse_values(std::istringstream ss) {
     return values;
 }
 
-// Parses an ETN file and allocates the coefficients.
 void PairETN::read_file(std::istream& is) {
     TextFileReader tfr(is);
 
-    // An untrained potential may omit the species count; training then sets it
     read_header(tfr, "ETN", "1.0.0");
 
     read_radial_basis(tfr);
 
-    // Shape of the input and of the tensor train
     tfr.expect("species_ranks");
     species_ranks = parse_values<int>(tfr.rest());
     tfr.expect("radial_funcs_counts");
@@ -378,8 +388,20 @@ void PairETN::read_file(std::istream& is) {
 
     prepare_cores();
 
-    // An untrained potential may omit the coefficients, and then takes the values of reset_coeffs
-    if (!tfr.next_line() || tfr.keyword() != "radial_coeffs") {
+    bool more = tfr.next_line();
+    while (more && tfr.keyword() == "tensor_head") {
+        std::istringstream ss = tfr.rest();
+        std::string name, bond_key, ls_key;
+        int bond;
+        if (!(ss >> name >> bond_key >> bond >> ls_key) || bond_key != "bond" || ls_key != "ls")
+            throw std::runtime_error("PairETN: a tensor_head line must read tensor_head = NAME, bond = i, ls = {l, ...}");
+        std::vector<int> ls;
+        for (int l; ss >> l;) ls.push_back(l);
+        add_tensor_head(name, bond, ls);
+        more = tfr.next_line();
+    }
+
+    if (!more || tfr.keyword() != "radial_coeffs") {
         trained = false;
         reset_coeffs();
         return;
@@ -387,7 +409,6 @@ void PairETN::read_file(std::istream& is) {
     if (species_count == 0)
         throw std::runtime_error("PairETN: a trained ETN file must give its species count");
 
-    // One line of values per block, of the length that the shape gives
     auto read_block = [&](std::vector<double>& block, const std::string& what) {
         tfr.advance();
         const std::vector<double> values = parse_values<double>(std::istringstream(tfr.line()));
@@ -417,10 +438,51 @@ void PairETN::read_file(std::istream& is) {
         if (!(species_ss >> species_coeffs[s]))
             throw std::runtime_error("PairETN: not enough species coefficients");
 
+    if (!tensor_heads.empty()) {
+        tfr.expect("tensor_head_coeffs");
+        for (TensorHead& head : tensor_heads)
+            read_block(head.coeffs, "tensor_head_coeffs of " + head.name);
+    }
+
     prepare_radial_mixing();
 }
 
-// Lays out the input, the bonds and the cores, and sizes the coefficient blocks and the work buffers.
+void PairETN::add_tensor_head(const std::string& name, int bond, const std::vector<int>& ls) {
+    if (name.empty() || name.find_first_of(" \t={},#") != std::string::npos)
+        throw std::runtime_error("PairETN: tensor head name '" + name + "' must be a nonempty word");
+    for (const TensorHead& head : tensor_heads)
+        if (head.name == name)
+            throw std::runtime_error("PairETN: two tensor heads are named " + name);
+    if (bond < 1 || bond >= get_core_count())
+        throw std::runtime_error("PairETN: tensor head " + name + " reads bond " + std::to_string(bond) + ", outside the intermediate bonds 1 .. " + std::to_string(get_core_count() - 1));
+    if (ls.empty())
+        throw std::runtime_error("PairETN: tensor head " + name + " has no l");
+
+    TensorHead head{name, bond, ls};
+    const std::vector<int>& ranks = bond_ranks[bond];
+    for (size_t k = 0; k < ls.size(); k++) {
+        const int l = ls[k];
+        if (std::find(ls.begin(), ls.begin() + k, l) != ls.begin() + k)
+            throw std::runtime_error("PairETN: tensor head " + name + " repeats l = " + std::to_string(l));
+        if (l < 0 || l >= (int) ranks.size() || ranks[l] == 0)
+            throw std::runtime_error("PairETN: tensor head " + name + " needs l = " + std::to_string(l) + ", which bond " + std::to_string(bond) + " has no rank for");
+        for (int m = -l; m <= l; m++) {
+            head.entries.push_back(bond_offsets[bond] + bond_shapes[bond].index(l, m));
+            head.columns.push_back(head.channel_count);
+            head.ranks.push_back(ranks[l]);
+        }
+        head.channel_count += ranks[l];
+        head.size += 2 * l + 1;
+    }
+    head.coeffs.assign((size_t) species_count * head.channel_count, 0.0);
+    tensor_heads.push_back(std::move(head));
+}
+
+void PairETN::set_tensor_head_coeffs(int h, const double* c) {
+    std::vector<double>& block = tensor_heads[h].coeffs;
+    std::copy(c, c + block.size(), block.begin());
+}
+
 void PairETN::prepare_cores() {
     const int l_count = (int) species_ranks.size();
     if (l_count == 0 || (int) radial_func_counts.size() != l_count || (int) radial_ranks.size() != l_count)
@@ -441,7 +503,6 @@ void PairETN::prepare_cores() {
 
     harmonics = RealHarmonics(l_count);
 
-    // The input carries the constant 1 ahead of the l = 0 radial channels
     std::vector<int> input_ranks = radial_ranks;
     input_ranks[0] += 1;
     input_shape = CovariantShape(input_ranks);
@@ -470,7 +531,6 @@ void PairETN::prepare_cores() {
         for (int c = 1; c < core_count - 1; c++)
             cores_im[c] = prepare_core(c, true);
 
-    // With more than 3 cores, bond b has an imaginary part for 2 <= b <= d-2, and core c for 1 <= c <= d-2.
     auto bond_has_im = [&](int b) { return has_imaginary_cores() && b >= 2 && b <= core_count - 2; };
     auto core_has_im = [&](int c) { return has_imaginary_cores() && c >= 1 && c <= core_count - 2; };
     core_terms.assign(core_count, {});
@@ -511,7 +571,6 @@ void PairETN::prepare_cores() {
     atom_core_product_ders.resize(block_products_size);
 }
 
-// Sets the first column of each coefficient block in the get_coeffs order, for the current shape and species count.
 void PairETN::prepare_columns() {
     const int l_count = (int) species_ranks.size();
     const int core_count = get_core_count();
@@ -528,8 +587,6 @@ void PairETN::prepare_columns() {
     species_columns = column;
 }
 
-// Lays out the real or imaginary part of core i, its coefficients ordered l3, n3, l2, n2, l1, n1 with n1 fastest.
-// Its blocks are the (l1, l2, l3) that pass the triangle rule, with an even sum for the real part and an odd sum for the imaginary part.
 Core PairETN::prepare_core(int i, bool imaginary) {
     const std::vector<int>& left = bond_shapes[i].ranks;
     const std::vector<int>& middle = input_shape.ranks;
@@ -574,7 +631,6 @@ Core PairETN::prepare_core(int i, bool imaginary) {
     return core;
 }
 
-// Computes S_l[s_i, s_j](n', n) = sum_k A_l[s_i, s_j, k] B_l[k, n', n] for each species pair.
 void PairETN::prepare_radial_mixing() {
     const int l_count = (int) species_ranks.size();
     radial_mixing.resize(l_count);

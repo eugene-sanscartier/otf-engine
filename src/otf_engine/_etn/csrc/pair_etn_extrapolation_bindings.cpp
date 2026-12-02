@@ -19,11 +19,11 @@ void bind_pair_etn_extrapolation(py::module_& m) {
 
     def_neighbors(cls, "compute", &compute,
                   R"doc(
-Compute the results of PairETN.compute and grade them against the active set of set_active_set().
+Compute the energy, forces and virial of PairETN.compute and grade them against the active set of set_active_set().
 
 Returns:
-    the dict of PairETN.compute with "max_grade", the largest neighborhood grade or the
-    configuration grade, and in neighborhood mode "nbh_grades" (n_atoms).
+    the dict of PairETN.compute, with "max_grade", the largest neighborhood
+    grade or the configuration grade, and in neighborhood mode "nbh_grades" (n_atoms).
 )doc");
 
     cls.def("set_active_set",

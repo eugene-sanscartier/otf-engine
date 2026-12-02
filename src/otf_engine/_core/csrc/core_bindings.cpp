@@ -58,7 +58,7 @@ Args:
         .def_property_readonly("displacements", &PyNeighbors::displacements);
 
     py::class_<FitStructure>(m, "FitStructure", "A training structure: its neighbor list at the cutoff of the potential, and its reference values.")
-        .def(py::init([](const PyNeighbors& nb, py::object energy, py::object forces, py::object virial, int number) {
+        .def(py::init([](const PyNeighbors& nb, py::object energy, py::object forces, py::object virial, int number, const std::map<std::string, DoubleArray>& tensors) {
                  const NeighList& list = nb.view();
                  const int n_pairs = std::accumulate(list.numneigh, list.numneigh + list.inum, 0);
 
@@ -88,14 +88,23 @@ Args:
                      s.has_virial = true;
                  }
                  s.number = number;
+                 for (const auto& [name, values] : tensors) {
+                     if (values.ndim() == 2 && values.shape(0) != list.n_atoms)
+                         throw std::runtime_error("FitStructure: tensor " + name + " has " + std::to_string(values.shape(0)) + " rows for " + std::to_string(list.n_atoms) + " atoms");
+                     if (values.ndim() != 1 && values.ndim() != 2)
+                         throw std::runtime_error("FitStructure: tensor " + name + " must have shape (components) or (n_atoms, components)");
+                     s.tensors[name] = {values.ndim() == 2, std::vector<double>(values.data(), values.data() + values.size())};
+                 }
                  return s;
-             }), py::arg("neighbors"), py::arg("energy") = py::none(), py::arg("forces") = py::none(), py::arg("virial") = py::none(), py::arg("number") = 0, R"doc(
+             }), py::arg("neighbors"), py::arg("energy") = py::none(), py::arg("forces") = py::none(), py::arg("virial") = py::none(), py::arg("number") = 0, py::arg("tensors") = std::map<std::string, DoubleArray>(), R"doc(
 Args:
     neighbors: the NeighList at the cutoff of the potential.
     energy: float or None.
     forces: (n_atoms, 3) or None.
     virial: (6) or None, in eV, ordered xx, yy, zz, xy, xz, yz.
     number: the number of the structure in the error tables.
+    tensors: the target of each tensor head by name, (components) for the structure or (n_atoms, components)
+        per atom, in the components of the head.
 )doc")
         .def_property_readonly("neighbors",
                                [](const FitStructure& s) {
