@@ -58,7 +58,7 @@ Args:
         .def_property_readonly("displacements", &PyNeighbors::displacements);
 
     py::class_<FitStructure>(m, "FitStructure", "A training structure: its neighbor list at the cutoff of the potential, and its reference values.")
-        .def(py::init([](const PyNeighbors& nb, py::object energy, py::object forces, py::object virial, int number, const std::map<std::string, DoubleArray>& tensors, py::object force_weights) {
+        .def(py::init([](const PyNeighbors& nb, py::object energy, py::object forces, py::object virial, int number, const std::map<std::string, DoubleArray>& tensors, py::object force_weights, int energy_group) {
                  const NeighList& list = nb.view();
                  const int n_pairs = std::accumulate(list.numneigh, list.numneigh + list.inum, 0);
 
@@ -94,6 +94,7 @@ Args:
                      s.force_weights.assign(w.data(), w.data() + w.size());
                  }
                  s.number = number;
+                 s.energy_group = energy_group;
                  for (const auto& [name, values] : tensors) {
                      if (values.ndim() == 2 && values.shape(0) != list.n_atoms)
                          throw std::runtime_error("FitStructure: tensor " + name + " has " + std::to_string(values.shape(0)) + " rows for " + std::to_string(list.n_atoms) + " atoms");
@@ -102,7 +103,7 @@ Args:
                      s.tensors[name] = {values.ndim() == 2, std::vector<double>(values.data(), values.data() + values.size())};
                  }
                  return s;
-             }), py::arg("neighbors"), py::arg("energy") = py::none(), py::arg("forces") = py::none(), py::arg("virial") = py::none(), py::arg("number") = 0, py::arg("tensors") = std::map<std::string, DoubleArray>(), py::arg("force_weights") = py::none(), R"doc(
+             }), py::arg("neighbors"), py::arg("energy") = py::none(), py::arg("forces") = py::none(), py::arg("virial") = py::none(), py::arg("number") = 0, py::arg("tensors") = std::map<std::string, DoubleArray>(), py::arg("force_weights") = py::none(), py::arg("energy_group") = -1, R"doc(
 Args:
     neighbors: the NeighList at the cutoff of the potential.
     energy: float or None.
@@ -112,6 +113,7 @@ Args:
     tensors: the target of each tensor head by name, (components) for the structure or (n_atoms, components)
         per atom, in the components of the head.
     force_weights: (n_atoms) or None, the factor of each atom's force weight in the loss.
+    energy_group: the energy group of the structure, whose structures fit their energies relative to one another, or -1.
 )doc")
         .def_property_readonly("neighbors",
                                [](const FitStructure& s) {

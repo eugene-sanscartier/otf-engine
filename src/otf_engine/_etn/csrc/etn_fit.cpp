@@ -16,7 +16,9 @@
 #include <stdexcept>
 
 ETNFit::ETNFit(ETN& potential, std::vector<FitStructure> structures, const ETNFitOptions& options, Comm& comm, std::ostream* log, std::function<void()> checkpoint)
-    : Fit(potential, std::move(structures), options, comm, log, std::move(checkpoint)) {}
+    : Fit(potential, std::move(structures), options, comm, log, std::move(checkpoint)) {
+    if (energy_group_count > 0) throw std::runtime_error("ETNFit fits no energy groups");
+}
 
 void ETNFit::add_species() {
     const int old_spec = potential.get_species_count();

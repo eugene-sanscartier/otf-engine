@@ -30,6 +30,7 @@ struct FitStructure {
     int number = 0;
     std::vector<double> species_factors;
     std::vector<double> force_weights;
+    int energy_group = -1;    // the structures of a group fit their energies relative to one another; -1 outside any group
 
     double force_factor(int i) const { return force_weights.empty() ? 1.0 : force_weights[i]; }
 

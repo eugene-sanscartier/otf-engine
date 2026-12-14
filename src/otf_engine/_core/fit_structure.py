@@ -39,6 +39,7 @@ class FitStructure(_core._ext.FitStructure):
                 or *atoms.arrays* per atom, where *atoms* has them.
 
         The factor of each atom's force weight in the loss is *atoms.arrays["force_weight"]*, 1 without it.
+        The energy group is *atoms.info["energy_group"]*, -1 without it.
         """
         results = atoms.calc.results
         energy = float(results["energy"]) if "energy" in results else None
@@ -52,4 +53,6 @@ class FitStructure(_core._ext.FitStructure):
 
         force_weights = numpy.asarray(atoms.arrays["force_weight"], dtype=float64) if "force_weight" in atoms.arrays else None
 
-        super().__init__(neighbors(atoms, cutoff, species_indices(atoms, species)), energy, forces, virial, number, tensors, force_weights)
+        energy_group = int(atoms.info.get("energy_group", -1))
+
+        super().__init__(neighbors(atoms, cutoff, species_indices(atoms, species)), energy, forces, virial, number, tensors, force_weights, energy_group)
