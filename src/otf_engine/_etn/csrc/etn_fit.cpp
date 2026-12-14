@@ -673,7 +673,7 @@ double ETNFit::energy_weight(const FitStructure& s) const {
 }
 
 double ETNFit::force_weight(const FitStructure& s, int i) const {
-    return options.balance_species ? options.force_weight * s.species_factors[s.types[i / 3]] : options.force_weight;
+    return (options.balance_species ? options.force_weight * s.species_factors[s.types[i / 3]] : options.force_weight) * s.force_factor(i / 3);
 }
 
 double ETNFit::virial_weight(const FitStructure& s, int k) const {

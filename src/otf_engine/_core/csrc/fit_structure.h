@@ -29,6 +29,9 @@ struct FitStructure {
     std::map<std::string, TensorTarget> tensors;
     int number = 0;
     std::vector<double> species_factors;
+    std::vector<double> force_weights;
+
+    double force_factor(int i) const { return force_weights.empty() ? 1.0 : force_weights[i]; }
 
     void balance_species() {
         std::vector<int> counts;

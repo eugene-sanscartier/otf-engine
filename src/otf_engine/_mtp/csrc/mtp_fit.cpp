@@ -995,7 +995,7 @@ double MTPFit::force_weight(const FitStructure& s, int i, const double* forces) 
     }
     if (options.balance_species)
         wgt *= s.species_factors[s.types[i]];
-    return wgt * options.select_factor;
+    return wgt * s.force_factor(i) * options.select_factor;
 }
 
 double MTPFit::stress_weight(const FitStructure& s) const {

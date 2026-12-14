@@ -181,6 +181,32 @@ def test_rescale_keeps_loss():
     assert abs(after - before) < 1e-10 * before
 
 
+def test_force_weights(structures):
+    """Per-atom force factors of 1 keep the loss, of 2 give the loss of a doubled force weight, and of 0 that of no forces."""
+
+    def weighted(factor):
+        found = []
+        for atoms in structures:
+            copy = atoms.copy()
+            copy.calc = atoms.calc
+            copy.arrays["force_weight"] = numpy.full(len(atoms), factor)
+            found += [copy]
+        return found
+
+    def loss(labelled_structures, **options):
+        stage = stages(TEMPLATE, labelled_structures, **MLP_ALGORITHM, **options)
+        stage.add_species()
+        stage.update_min_dist()
+        found = stage.objective(stage.coeffs)[0]
+        return found
+
+    plain = loss(structures, force_weight="0.01")
+
+    assert loss(weighted(1.0), force_weight="0.01") == pytest.approx(plain, rel=1e-14)
+    assert loss(weighted(2.0), force_weight="0.01") == pytest.approx(loss(structures, force_weight="0.02"), rel=1e-12)
+    assert loss(weighted(0.0), force_weight="0.01") == pytest.approx(loss(structures, force_weight="0"), rel=1e-12)
+
+
 @pytest.mark.parametrize("options, loss_tol, grad_tol", [(MLP_ALGORITHM, 1e-12, 1e-10), ({}, 1e-10, 1e-5)], ids=["mlp", "recipe"])
 def test_threads(options, loss_tol, grad_tol, structures):
     """The objective and its gradient do not depend on how many threads share the structures, to rounding.
