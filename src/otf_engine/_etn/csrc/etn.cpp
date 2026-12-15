@@ -676,6 +676,18 @@ void ETN::eval_site_tensors(const NeighList& list, const ForwardsPass& pass, int
     }
 }
 
+void ETN::eval_tensor_head_grad(const NeighList& list, const ForwardsPass& pass, int h, const double* dloss_dsite_tensors, double* loss_grad) const {
+    const TensorHead& head = tensor_heads[h];
+    for (int ii = 0; ii < list.inum; ii++) {
+        const int i = list.ilist[ii];
+        double* grad = loss_grad + (size_t) list.types[i] * head.channel_count;
+        for (int k = 0; k < head.size; k++) {
+            const double seed = dloss_dsite_tensors[(size_t) i * head.size + k];
+            for (int n = 0; n < head.ranks[k]; n++) grad[head.columns[k] + n] += seed * pass.bond_val(ii, head.entries[k] + n);
+        }
+    }
+}
+
 void ETN::loss_grad_chunk_forwards(const NeighList& list, int ii_begin, int ii_end, int nbr_offset, const double* dloss_dforces, const double (&S)[3][3], ForwardsPass::Chunk& chunk) {
     const int l_count = (int) species_ranks.size();
     const int core_count = get_core_count();

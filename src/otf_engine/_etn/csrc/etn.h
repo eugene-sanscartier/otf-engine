@@ -35,6 +35,7 @@ class ETN : public PairETN {
     void eval_loss_grad_backwards(const NeighList& list, const ForwardsPass& pass, double dloss_denergy, const std::vector<const double*>& dloss_dsite_tensors, double* loss_grad);
 
     void eval_site_tensors(const NeighList& list, const ForwardsPass& pass, int h, double* site_tensors_out) const;
+    void eval_tensor_head_grad(const NeighList& list, const ForwardsPass& pass, int h, const double* dloss_dsite_tensors, double* loss_grad) const;
 
   private:
     void prepare_loss_grad(const NeighList& list);

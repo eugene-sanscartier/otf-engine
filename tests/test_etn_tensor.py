@@ -224,6 +224,38 @@ def test_joint_gradient(structures, tmp_path, per_atom, varpro):
         assert min(errors) < 1e-4
 
 
+def test_loss_grad_through_site_tensors(structures):
+    """eval_site_tensors gives the site_tensors of compute, and eval_loss_grad_backwards matches the central differences
+    of a loss quadratic in the site tensors and linear in the energy, along the coefficients of the ETN and of each head."""
+    potential = etn_with_heads(seed=10)
+    nl = neighbors(structures[1], potential.get_max_cutoff())
+    coeffs = numpy.asarray(potential.get_coeffs())
+    head_coeffs = [head.coeffs for head in potential.get_tensor_heads()]
+
+    def loss(c, heads):
+        potential.set_coeffs(c)
+        for h, w in enumerate(heads): potential.set_tensor_head_coeffs(h, w)
+        result = potential.compute(nl)
+        return 0.3 * result["energy"] + sum((result["site_tensors"][name] ** 2).sum() for name in NAMES)
+
+    forwards_pass = potential.eval_loss_grad_forwards(nl)
+    site_tensors = potential.eval_site_tensors(forwards_pass)
+    expected = potential.compute(nl)["site_tensors"]
+    for name in NAMES: numpy.testing.assert_allclose(site_tensors[name], expected[name], rtol=1e-12, atol=1e-14)
+    grad, head_grads = potential.eval_loss_grad_backwards(forwards_pass, {name: 2 * site_tensors[name] for name in NAMES}, 0.3)
+
+    rng = numpy.random.default_rng(11)
+    step = 1e-5
+    xi = rng.standard_normal(len(coeffs))
+    numeric = (loss(coeffs + step * xi, head_coeffs) - loss(coeffs - step * xi, head_coeffs)) / (2 * step)
+    assert numeric == pytest.approx(grad @ xi, rel=1e-6)
+    for h, name in enumerate(NAMES):
+        xi = rng.standard_normal(head_coeffs[h].shape)
+        moved = [[w + sign * step * xi if k == h else w for k, w in enumerate(head_coeffs)] for sign in (1, -1)]
+        numeric = (loss(coeffs, moved[0]) - loss(coeffs, moved[1])) / (2 * step)
+        assert numeric == pytest.approx((head_grads[name] * xi).sum(), rel=1e-6)
+
+
 def tensor_rmse(potential, labelled):
     """RMSE of the structure outputs of both heads of potential against the targets of labelled."""
     squares = [(head_outputs(potential, atoms)["tensors"][name] - atoms.info[name]) ** 2 for atoms in labelled for name in NAMES]
