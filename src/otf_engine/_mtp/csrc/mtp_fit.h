@@ -144,6 +144,10 @@ class MTPFit : public Fit<MTP, MTPFitOptions> {
     std::vector<std::vector<double>> linear_rows;    // per structure, [(1 + 3 n_atoms + 6) * n_linear]
     std::vector<double> linear_rows_at;              // [n_radial radial coefficients | scaling]
 
+    // The structures of this rank by energy unit: a structure outside every energy group, or the structures of one group,
+    // whose energy terms are taken relative to their weighted mean over it.
+    std::vector<std::vector<int>> energy_units;
+
     // Scratch per structure, and the gradient of evaluate on this rank
     std::vector<double> local_grad, linear_values;
     std::vector<double> site_energy_grad, force_grad, virial_grad;

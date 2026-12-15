@@ -5,6 +5,7 @@ import numpy
 import pytest
 
 from conftest import DATA, MTP_REFERENCE
+from ase.calculators.singlepoint import SinglePointCalculator
 from otf_engine._core.calculator import PairCalculator
 from otf_engine._core import FitStructure
 from otf_engine.train import MLP_ALGORITHM
@@ -59,12 +60,24 @@ OPTION_SETS = {
 FRACTION_COPIES = 11
 
 
+def off_teacher(stage):
+    """The teacher's coefficients with its radial ones moved by 1%, off the teacher, where the gradient vanishes."""
+    n_radial = stage.potential.get_radial_coeff_count()
+    x = stage.coeffs.copy()
+    x[:n_radial] *= 1 + 0.01 * numpy.random.default_rng(1).standard_normal(n_radial)
+    return x
+
+
 @pytest.mark.parametrize("name", OPTION_SETS)
 def test_gradient(name, structures):
     """The objective's gradient matches fourth-order finite differences along 4 directions, tangent under riemannian."""
     options, tol = OPTION_SETS[name]
     copies = FRACTION_COPIES if "varpro_fraction" in options else 1
-    stage = stages(TEACHER, structures * copies, **options)
+    assert_gradient(stages(TEACHER, structures * copies, **options), options, tol)
+
+
+def assert_gradient(stage, options, tol):
+    """The objective's gradient off the teacher matches fourth-order finite differences along 4 directions."""
     riemannian, varpro = options.get("riemannian") != "false", options.get("varpro") != "false"
     n_radial = stage.potential.get_radial_coeff_count()
     radial = numpy.asarray(stage.potential.get_radial_basis_coeffs())
@@ -82,8 +95,7 @@ def test_gradient(name, structures):
         q, r = numpy.linalg.qr(rows(c).T)
         return with_rows(c, (q * numpy.sign(numpy.diag(r))).T)
 
-    x = stage.coeffs.copy()
-    x[:n_radial] *= 1 + 0.01 * numpy.random.default_rng(1).standard_normal(n_radial)    # off the teacher, where the gradient vanishes
+    x = off_teacher(stage)
     if riemannian: x = retract(x)
     grad = stage.objective(x)[1]
     W, G = rows(x), rows(grad)
@@ -179,6 +191,126 @@ def test_rescale_keeps_loss():
 
     assert stage.scaling != scaling
     assert abs(after - before) < 1e-10 * before
+
+
+def test_force_weights(structures):
+    """Per-atom force factors of 1 keep the loss, of 2 give the loss of a doubled force weight, and of 0 that of no forces."""
+
+    def weighted(factor):
+        found = []
+        for atoms in structures:
+            copy = atoms.copy()
+            copy.calc = atoms.calc
+            copy.arrays["force_weight"] = numpy.full(len(atoms), factor)
+            found += [copy]
+        return found
+
+    def loss(labelled_structures, **options):
+        stage = stages(TEMPLATE, labelled_structures, **MLP_ALGORITHM, **options)
+        stage.add_species()
+        stage.update_min_dist()
+        found = stage.objective(stage.coeffs)[0]
+        return found
+
+    plain = loss(structures, force_weight="0.01")
+
+    assert loss(weighted(1.0), force_weight="0.01") == pytest.approx(plain, rel=1e-14)
+    assert loss(weighted(2.0), force_weight="0.01") == pytest.approx(loss(structures, force_weight="0.02"), rel=1e-12)
+    assert loss(weighted(0.0), force_weight="0.01") == pytest.approx(loss(structures, force_weight="0"), rel=1e-12)
+
+
+# Energy group of each of the 6 structures, in each copy: two groups and a group of one
+GROUP_PATTERN = [0, 0, 0, 1, 1, 2]
+
+
+def grouped(structures, shifts=None):
+    """Copies of structures in the energy groups of GROUP_PATTERN, each copy of the 6 with groups of its own, their reference energies shifted by shifts[group]."""
+    found = []
+    for k, atoms in enumerate(structures):
+        group = 3 * (k // 6) + GROUP_PATTERN[k % 6]
+        results = dict(atoms.calc.results)
+        if shifts is not None: results["energy"] += shifts[group]
+        copy = atoms.copy()
+        copy.calc = SinglePointCalculator(copy, **results)
+        copy.info["energy_group"] = group
+        found += [copy]
+    return found
+
+
+@pytest.mark.parametrize("name", ["mlp", "recipe", "varpro_fraction"])
+def test_energy_groups_gradient(name, structures):
+    """With energy groups, the objective's gradient matches finite differences."""
+    options, tol = OPTION_SETS[name]
+    copies = FRACTION_COPIES if "varpro_fraction" in options else 1
+    assert_gradient(stages(TEACHER, grouped(structures * copies), **options), options, tol)
+
+
+@pytest.mark.parametrize("name", ["mlp", "recipe", "varpro_fraction"])
+def test_energy_groups_shift(name, structures):
+    """Shifting the reference energies of each energy group by a constant of its own keeps the objective and its gradient, and moves them without groups."""
+    options, _ = OPTION_SETS[name]
+    copies = FRACTION_COPIES if "varpro_fraction" in options else 1
+    shifts = numpy.random.default_rng(2).normal(scale=10.0, size=3 * copies)
+    stage = stages(TEACHER, grouped(structures * copies), **options)
+    x = off_teacher(stage)
+    loss, grad = stage.objective(x)
+    shifted_loss, shifted_grad = stages(TEACHER, grouped(structures * copies, shifts), **options).objective(x)
+
+    assert shifted_loss == pytest.approx(loss, rel=1e-9)
+    assert numpy.max(numpy.abs(shifted_grad - grad)) <= 1e-5 * numpy.max(numpy.abs(grad))
+    ungrouped = []
+    for atoms in grouped(structures * copies, shifts):
+        del atoms.info["energy_group"]
+        ungrouped += [atoms]
+    assert stages(TEACHER, ungrouped, **options).objective(x)[0] > 2 * loss
+
+
+def test_energy_group_of_one(structures):
+    """A structure alone in its energy group fits as one without an energy."""
+    singles, unlabelled = [], []
+    for k, atoms in enumerate(structures):
+        results = dict(atoms.calc.results)
+        copy = atoms.copy()
+        copy.calc = SinglePointCalculator(copy, **results)
+        copy.info["energy_group"] = k
+        singles += [copy]
+        del results["energy"]
+        copy = atoms.copy()
+        copy.calc = SinglePointCalculator(copy, **results)
+        unlabelled += [copy]
+    stage = stages(TEACHER, singles)
+    x = off_teacher(stage)
+    loss, grad = stage.objective(x)
+    expected_loss, expected_grad = stages(TEACHER, unlabelled).objective(x)
+
+    assert loss == pytest.approx(expected_loss, rel=1e-10)
+    assert numpy.max(numpy.abs(grad - expected_grad)) <= 1e-6 * numpy.max(numpy.abs(expected_grad))
+
+
+def test_energy_groups_threads(structures):
+    """With energy groups, the objective does not depend on how many threads share the structures, to rounding: the threads take each group whole."""
+    from otf_engine._mtp._mtp_testing import objective_on_threads
+
+    coeffs = stages(TEACHER, structures).coeffs
+    one = objective_on_threads(str(TEACHER), labelled(grouped(structures)), {"log": "none"}, coeffs, 1)
+    for ranks in (2, 3):
+        loss, grad = objective_on_threads(str(TEACHER), labelled(grouped(structures)), {"log": "none"}, coeffs, ranks)
+        assert abs(loss - one[0]) <= 1e-10 * abs(one[0])
+        assert numpy.max(numpy.abs(grad - one[1])) <= 1e-5 * numpy.max(numpy.abs(one[1]))
+
+
+def test_share():
+    """Under MPI, each structure outside an energy group and each group whole at its first structure takes the next rank."""
+    from otf_engine.train import share
+
+    training_set = []
+    for group in [-1, 0, -1, 0, 1, 1, -1]:
+        atoms = ase.Atoms("H")
+        if group >= 0: atoms.info["energy_group"] = group
+        training_set += [atoms]
+
+    assert share(training_set, 0, 2) == [0, 2, 6]
+    assert share(training_set, 1, 2) == [1, 3, 4, 5]
 
 
 @pytest.mark.parametrize("options, loss_tol, grad_tol", [(MLP_ALGORITHM, 1e-12, 1e-10), ({}, 1e-10, 1e-5)], ids=["mlp", "recipe"])

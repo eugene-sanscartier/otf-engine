@@ -51,6 +51,22 @@ MLP_ALGORITHM = {"varpro": "false", "riemannian": "false", "reg_once": "false", 
 MLIP4_ALGORITHM = {"init_random": "false", "init_species": "false", "varpro": "false", "reg_at_main": "false", "force_weight": "0.01", "balance_species": "false", "no_mindist_update": "true"}
 
 
+def share(training_set: list, rank: int, size: int) -> list[int]:
+    """Return the indices of the structures of *training_set* that rank *rank* of *size* fits.
+
+    Each structure outside an energy group, and each energy group whole at its first structure, takes the next rank,
+    as the thread fit deals them.
+    """
+    indices, group_rank, k = [], {}, 0
+    for i, atoms in enumerate(training_set):
+        group = atoms.info.get("energy_group", -1)
+        if group < 0 or group not in group_rank:
+            group_rank[group] = k % size
+            k += 1
+        if group_rank[group] == rank: indices += [i]
+    return indices
+
+
 def fit(potential_path: str, structures, options: dict, checkpoint=None, ranks: int | None = None, comm=None, inverse_hessian=None):
     """Fit the potential in *potential_path* with fit_mtp or fit_etn, by the model of the file.
 
@@ -95,7 +111,7 @@ def train(potential_path: str, training_set: list, save_path: str, options: dict
 
     cutoff = template.get_max_cutoff()
     tensor_names = [head.name for head in template.get_tensor_heads()] if hasattr(template, "get_tensor_heads") else []
-    structures = (FitStructure(training_set[i], cutoff, i + 1, species, tensor_names) for i in range(rank, len(training_set), size))
+    structures = (FitStructure(training_set[i], cutoff, i + 1, species, tensor_names) for i in share(training_set, rank, size))
     options = {key: str(value) for key, value in (options or {}).items()}
     if species: options.setdefault("species", ",".join(species))
     potential = fit(potential_path, structures, options, checkpoint=lambda potential: potential.write(save_path), ranks=ranks, comm=comm)

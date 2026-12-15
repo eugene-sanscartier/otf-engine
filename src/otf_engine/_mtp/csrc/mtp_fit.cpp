@@ -9,10 +9,12 @@
 #include <Eigen/Dense>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -43,6 +45,14 @@ MTPFit::MTPFit(MTP& potential, std::vector<FitStructure> structures, const MTPFi
     }
     for (int moment : potential.get_alpha_moment_mapping())
         scalar_degree.push_back(moment_degree[moment]);
+
+    std::map<int, size_t> unit_of_group;
+    for (size_t index = 0; index < this->structures.size(); index++) {
+        const int group = this->structures[index].energy_group;
+        auto [entry, first] = unit_of_group.try_emplace(group, energy_units.size());
+        if (group < 0 || first) energy_units.emplace_back();
+        energy_units[group < 0 ? energy_units.size() - 1 : entry->second].push_back((int) index);
+    }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -490,6 +500,11 @@ void MTPFit::assemble_linear(bool subset) {
     std::vector<double> scratch_rows;
     if (options.varpro) linear_rows.resize(structures.size());
     const double subset_scale = subset ? 1.0 / options.varpro_fraction : 1.0;
+    struct GroupedEnergies {
+        std::vector<double> weights, energies;
+        std::vector<Eigen::RowVectorXd> rows;
+    };
+    std::map<int, GroupedEnergies> grouped;
     for (size_t index = 0; index < structures.size(); index++) {
         const FitStructure& s = structures[index];
         if (subset && !varpro_subset[index]) {
@@ -513,7 +528,12 @@ void MTPFit::assemble_linear(bool subset) {
         for (int k = 0; k < 6; k++) rows.row(1 + 3 * list.n_atoms + k) = component(virial_grad, k);
 
         int m = 0;
-        if (s.has_energy) {
+        if (s.has_energy && s.energy_group >= 0) {
+            GroupedEnergies& group = grouped[s.energy_group];
+            group.weights.push_back(subset_scale * energy_weight(s));
+            group.energies.push_back(s.energy);
+            group.rows.push_back(rows.row(0));
+        } else if (s.has_energy) {
             const double root = std::sqrt(subset_scale * energy_weight(s));
             equations.row(m) = root * rows.row(0);
             references[m++] = root * s.energy;
@@ -538,6 +558,31 @@ void MTPFit::assemble_linear(bool subset) {
 
         matrix.selfadjointView<Eigen::Upper>().rankUpdate(equations.topRows(m).transpose());
         vector.noalias() += equations.topRows(m).transpose() * references.head(m);
+    }
+
+    // the energy equations of a group, centred on their weighted means over it
+    for (const auto& [number, group] : grouped) {
+        const int k = (int) group.weights.size();
+        double total = 0.0, mean_energy = 0.0;
+        Eigen::RowVectorXd mean_row = Eigen::RowVectorXd::Zero(n);
+        for (int i = 0; i < k; i++) {
+            total += group.weights[i];
+            mean_energy += group.weights[i] * group.energies[i];
+            mean_row += group.weights[i] * group.rows[i];
+        }
+        if (total == 0.0) continue;
+        mean_energy /= total;
+        mean_row /= total;
+
+        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> centred(k, n);
+        Eigen::VectorXd centred_energies(k);
+        for (int i = 0; i < k; i++) {
+            const double root = std::sqrt(group.weights[i]);
+            centred.row(i) = root * (group.rows[i] - mean_row);
+            centred_energies[i] = root * (group.energies[i] - mean_energy);
+        }
+        matrix.selfadjointView<Eigen::Upper>().rankUpdate(centred.transpose());
+        vector.noalias() += centred.transpose() * centred_energies;
     }
     if (options.varpro) {
         linear_rows_at.assign(coeffs.begin(), coeffs.begin() + n_radial);
@@ -760,18 +805,43 @@ double MTPFit::evaluate(std::vector<double>& grad, int n, bool radial, double te
         for (bool by_mu : {false, true}) {
             // at x, seeded by J mu; at mu, seeded by J x - y
             potential.set_coeffs(by_mu ? at_mu.data() : coeffs.data());
+            const double* factors = by_mu ? coeffs.data() + n_radial : mu.data();
+
+            // per energy group, the weighted means of the energy values and references: total weight, value, reference
+            std::map<int, std::array<double, 3>> group_means;
+            for (size_t index = 0; index < structures.size(); index++) {
+                const FitStructure& s = structures[index];
+                if (linear_rows[index].empty() || !s.has_energy || s.energy_group < 0) continue;
+                const double value = Eigen::Map<const Eigen::RowVectorXd>(linear_rows[index].data(), n_linear).dot(Eigen::Map<const Eigen::VectorXd>(factors, n_linear));
+                std::array<double, 3>& means = group_means[s.energy_group];
+                means[0] += energy_weight(s);
+                means[1] += energy_weight(s) * value;
+                means[2] += energy_weight(s) * s.energy;
+            }
+            for (auto& [number, means] : group_means)
+                if (means[0] > 0.0) {
+                    means[1] /= means[0];
+                    means[2] /= means[0];
+                }
+
             for (size_t index = 0; index < structures.size(); index++) {
                 if (linear_rows[index].empty()) continue;
                 const FitStructure& s = structures[index];
                 const NeighList list = s.list();
                 const int m = 1 + 3 * list.n_atoms + 6;
-                const double* factors = by_mu ? coeffs.data() + n_radial : mu.data();
                 linear_values.resize(m);
                 Eigen::Map<Eigen::VectorXd>(linear_values.data(), m).noalias() = Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>(linear_rows[index].data(), m, n_linear) * Eigen::Map<const Eigen::VectorXd>(factors, n_linear);
 
                 double energy_seed = 0.0, virial_seed[6] = {};
                 dloss_dforces.assign((size_t) list.n_atoms * 3, 0.0);
-                if (s.has_energy) energy_seed = -subset_scale * energy_weight(s) * (linear_values[0] - (by_mu ? s.energy : 0.0));
+                if (s.has_energy) {
+                    double value = linear_values[0], reference = by_mu ? s.energy : 0.0;
+                    if (s.energy_group >= 0) {
+                        value -= group_means[s.energy_group][1];
+                        if (by_mu) reference -= group_means[s.energy_group][2];
+                    }
+                    energy_seed = -subset_scale * energy_weight(s) * (value - reference);
+                }
                 if (options.force_weight != 0 && s.has_forces)
                     for (int ii = 0; ii < list.inum; ii++) {
                         const int atom = list.ilist[ii];
@@ -814,63 +884,83 @@ double MTPFit::loss_grad(std::vector<double>& grad) {
     std::fill_n(loss_terms, 3, 0.0);
     const bool from_rows = linear_rows.size() == structures.size() && linear_rows_at.size() == (size_t) n_radial + 1 && std::equal(coeffs.begin(), coeffs.begin() + n_radial, linear_rows_at.begin()) && linear_rows_at[n_radial] == potential.get_scaling();
 
-    for (size_t index = 0; index < structures.size(); index++) {
-        const FitStructure& s = structures[index];
-        const NeighList list = s.list();
-        double energy;
-        const double *forces, *virial;
-        if (from_rows && !linear_rows[index].empty()) {
-            const int m = 1 + 3 * list.n_atoms + 6;
-            linear_values.resize(m);
-            Eigen::Map<Eigen::VectorXd>(linear_values.data(), m).noalias() = Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>(linear_rows[index].data(), m, n_linear) * Eigen::Map<const Eigen::VectorXd>(coeffs.data() + n_radial, n_linear);
-            energy = linear_values[0];
-            forces = linear_values.data() + 1;
-            virial = linear_values.data() + 1 + 3 * list.n_atoms;
-        } else {
-            potential.compute(list);
-            energy = potential.get_energy();
-            forces = potential.get_forces().data();
-            virial = potential.get_virial().data();
-        }
+    std::vector<double> residuals, weights;
+    std::vector<std::vector<double>> unit_dforces;
+    std::vector<std::array<double, 6>> unit_dvirial;
+    for (const std::vector<int>& unit : energy_units) {
+        const size_t k = unit.size();
+        residuals.assign(k, 0.0);
+        weights.assign(k, 0.0);
+        unit_dforces.resize(k);
+        unit_dvirial.assign(k, {});
 
-        dloss_dforces.assign((size_t) list.n_atoms * 3, 0.0);
-        double dloss_dvirial[6] = {};
-        double dloss_denergy = 0.0;
-
-        // the energy term comes last
-        if (options.force_weight != 0 && s.has_forces)
-            for (int ii = 0; ii < list.inum; ii++) {
-                const int i = list.ilist[ii];
-                const double wgt = force_weight(s, i, forces);
-                for (int a = 0; a < 3; a++) {
-                    const double diff = forces[i * 3 + a] - s.forces[i * 3 + a];
-                    loss += wgt * diff * diff;
-                    loss_terms[1] += wgt * diff * diff;
-                    dloss_dforces[i * 3 + a] = 2.0 * wgt * diff;
-                }
+        for (size_t j = 0; j < k; j++) {
+            const size_t index = unit[j];
+            const FitStructure& s = structures[index];
+            const NeighList list = s.list();
+            double energy;
+            const double *forces, *virial;
+            if (from_rows && !linear_rows[index].empty()) {
+                const int m = 1 + 3 * list.n_atoms + 6;
+                linear_values.resize(m);
+                Eigen::Map<Eigen::VectorXd>(linear_values.data(), m).noalias() = Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>(linear_rows[index].data(), m, n_linear) * Eigen::Map<const Eigen::VectorXd>(coeffs.data() + n_radial, n_linear);
+                energy = linear_values[0];
+                forces = linear_values.data() + 1;
+                virial = linear_values.data() + 1 + 3 * list.n_atoms;
+            } else {
+                potential.compute(list);
+                energy = potential.get_energy();
+                forces = potential.get_forces().data();
+                virial = potential.get_virial().data();
             }
 
-        if (options.stress_weight != 0 && s.has_virial) {
-            const double wgt = stress_weight(s);
-            for (int a = 0; a < 3; a++)
-                for (int b = 0; b < 3; b++) {
-                    const int k = VIRIAL_INDEX[a][b];
-                    const double diff = virial[k] - s.virial[k];
-                    loss += wgt * diff * diff;
-                    loss_terms[2] += wgt * diff * diff;
-                    dloss_dvirial[k] += 2.0 * wgt * diff;
+            std::vector<double>& dforces = unit_dforces[j];
+            dforces.assign((size_t) list.n_atoms * 3, 0.0);
+            if (options.force_weight != 0 && s.has_forces)
+                for (int ii = 0; ii < list.inum; ii++) {
+                    const int i = list.ilist[ii];
+                    const double wgt = force_weight(s, i, forces);
+                    for (int a = 0; a < 3; a++) {
+                        const double diff = forces[i * 3 + a] - s.forces[i * 3 + a];
+                        loss += wgt * diff * diff;
+                        loss_terms[1] += wgt * diff * diff;
+                        dforces[i * 3 + a] = 2.0 * wgt * diff;
+                    }
                 }
+
+            if (options.stress_weight != 0 && s.has_virial) {
+                const double wgt = stress_weight(s);
+                for (int a = 0; a < 3; a++)
+                    for (int b = 0; b < 3; b++) {
+                        const int c = VIRIAL_INDEX[a][b];
+                        const double diff = virial[c] - s.virial[c];
+                        loss += wgt * diff * diff;
+                        loss_terms[2] += wgt * diff * diff;
+                        unit_dvirial[j][c] += 2.0 * wgt * diff;
+                    }
+            }
+
+            if (options.energy_weight != 0 && s.has_energy) {
+                weights[j] = energy_weight(s);
+                residuals[j] = energy - s.energy;
+            }
         }
 
-        if (options.energy_weight != 0 && s.has_energy) {
-            const double wgt = energy_weight(s);
-            const double diff = energy - s.energy;
-            loss += wgt * diff * diff;
-            loss_terms[0] += wgt * diff * diff;
-            dloss_denergy = 2.0 * wgt * diff;
+        // the energy terms come last, those of a group relative to their weighted mean over it
+        double mean = 0.0, total = 0.0;
+        if (structures[unit[0]].energy_group >= 0) {
+            for (size_t j = 0; j < k; j++) {
+                total += weights[j];
+                mean += weights[j] * residuals[j];
+            }
+            if (total > 0.0) mean /= total;
         }
-
-        potential.eval_loss_grad(list, dloss_denergy, dloss_dforces.data(), dloss_dvirial, grad.data());
+        for (size_t j = 0; j < k; j++) {
+            const double diff = residuals[j] - mean;
+            loss += weights[j] * diff * diff;
+            loss_terms[0] += weights[j] * diff * diff;
+            potential.eval_loss_grad(structures[unit[j]].list(), 2.0 * weights[j] * diff, unit_dforces[j].data(), unit_dvirial[j].data(), grad.data());
+        }
     }
 
     return loss;
@@ -995,7 +1085,7 @@ double MTPFit::force_weight(const FitStructure& s, int i, const double* forces) 
     }
     if (options.balance_species)
         wgt *= s.species_factors[s.types[i]];
-    return wgt * options.select_factor;
+    return wgt * s.force_factor(i) * options.select_factor;
 }
 
 double MTPFit::stress_weight(const FitStructure& s) const {

@@ -133,12 +133,18 @@ inline std::ostream* open_log(const std::string& target, std::ofstream& file) {
     return nullptr;
 }
 
-// Splits structures, an iterable of FitStructure, round-robin into rank_count shares.
+// Splits structures, an iterable of FitStructure, round-robin into rank_count shares: each structure outside an
+// energy group, and each energy group whole at its first structure, takes the next rank (train.share, under MPI).
 inline std::vector<std::vector<FitStructure>> split_structures(py::iterable structures, int rank_count) {
     std::vector<std::vector<FitStructure>> shares(rank_count);
+    std::map<int, int> group_rank;
     int k = 0;
-    for (py::handle item : structures)
-        shares[k++ % rank_count].push_back(item.cast<FitStructure>());
+    for (py::handle item : structures) {
+        FitStructure s = item.cast<FitStructure>();
+        auto [entry, first] = group_rank.try_emplace(s.energy_group, k % rank_count);
+        const int r = s.energy_group < 0 || first ? k++ % rank_count : entry->second;
+        shares[r].push_back(std::move(s));
+    }
     return shares;
 }
 

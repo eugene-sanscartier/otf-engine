@@ -62,6 +62,17 @@ class Fit {
         comm.allreduce(&local_count, &structure_count, 1, ReduceOp::sum);
         if (structure_count == 0)
             throw std::runtime_error("no training structures");
+
+        int local_last = -1, last = -1;
+        for (const FitStructure& s : this->structures) local_last = std::max(local_last, s.energy_group);
+        comm.allreduce(&local_last, &last, 1, ReduceOp::max);
+        energy_group_count = last + 1;
+        std::vector<int> held_here(energy_group_count, 0), held(energy_group_count, 0);
+        for (const FitStructure& s : this->structures)
+            if (s.energy_group >= 0) held_here[s.energy_group] = 1;
+        comm.allreduce(held_here.data(), held.data(), energy_group_count, ReduceOp::sum);
+        for (int g = 0; g < energy_group_count; g++)
+            if (held[g] > 1) throw std::runtime_error("energy group " + std::to_string(g) + " spans " + std::to_string(held[g]) + " ranks");
         if (this->options.varpro_fraction * structure_count < VARPRO_MIN_DRAWN) this->options.varpro_fraction = 1.0;
 
         load_coeffs();
@@ -173,7 +184,7 @@ class Fit {
         varpro_subset.assign(structures.size(), false);
         int local = 0, total = 0;
         for (size_t k = 0; k < structures.size(); k++) {
-            std::seed_seq seed{options.random_seed, draw, structures[k].number};
+            std::seed_seq seed{options.random_seed, draw, structures[k].energy_group < 0 ? structures[k].number : -1 - structures[k].energy_group};
             std::mt19937 generator(seed);
             varpro_subset[k] = std::uniform_real_distribution<>(0.0, 1.0)(generator) < options.varpro_fraction;
             local += varpro_subset[k] ? 1 : 0;
@@ -195,6 +206,7 @@ class Fit {
     Comm& comm;
     const int rank, size;
     int structure_count = 0;
+    int energy_group_count = 0;    // one more than the largest energy group of the training set
     std::ostream* log;
     std::function<void()> checkpoint;
 
