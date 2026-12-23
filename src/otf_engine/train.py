@@ -45,7 +45,7 @@ def errors(potential_path: str, structures: list, title: str, first: int = 1) ->
 
 
 # Fit options that give the mlp algorithm in place of the MTP fit defaults.
-MLP_ALGORITHM = {"varpro": "false", "riemannian": "false", "reg_once": "false", "reg_at_main": "false", "no_orthogonalize": "false", "ldlt": "false", "reg_follows_scaling": "false", "init_noise": "5", "balance_species": "false"}
+MLP_ALGORITHM = {"varpro": "false", "riemannian": "false", "reg_once": "false", "reg_at_main": "false", "no_orthogonalize": "false", "ldlt": "false", "reg_follows_scaling": "false", "init_noise": "5", "reg_param": "1e-10", "balance_species": "false"}
 
 # Fit options that give the mlip-4 algorithm in place of the ETN fit defaults.
 MLIP4_ALGORITHM = {"init_random": "false", "init_species": "false", "varpro": "false", "reg_at_main": "false", "force_weight": "0.01", "balance_species": "false", "no_mindist_update": "true"}

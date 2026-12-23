@@ -125,7 +125,7 @@ def test_teacher_linear_fit(teacher_labelled):
 
     The teacher's loss is its regularization alone, and the fit minimizes the data and the regularization together.
     """
-    stage = stages(TEACHER, teacher_labelled, **MLP_ALGORITHM, reg_param="1e-16")
+    stage = stages(TEACHER, teacher_labelled, **{**MLP_ALGORITHM, "reg_param": "1e-16"})
     n_radial = stage.potential.get_radial_coeff_count()
     teacher = stage.coeffs.copy()
     at_teacher = stage.objective(teacher)[0]
@@ -181,7 +181,7 @@ def test_dimer_rescale():
 
 def test_rescale_keeps_loss():
     """On dimers, the final rescale (no_orthogonalize) moves the scaling and leaves the loss, regularization included, unchanged."""
-    stage = dimer_stage()
+    stage = dimer_stage(reg_param="1e-10")
     stage.orthogonalizing = False
     before = stage.objective(stage.coeffs)[0]
     scaling = stage.scaling
@@ -291,10 +291,11 @@ def test_energy_groups_threads(structures):
     """With energy groups, the objective does not depend on how many threads share the structures, to rounding: the threads take each group whole."""
     from otf_engine._mtp._mtp_testing import objective_on_threads
 
+    options = {"log": "none", "reg_param": "1e-10"}
     coeffs = stages(TEACHER, structures).coeffs
-    one = objective_on_threads(str(TEACHER), labelled(grouped(structures)), {"log": "none"}, coeffs, 1)
+    one = objective_on_threads(str(TEACHER), labelled(grouped(structures)), options, coeffs, 1)
     for ranks in (2, 3):
-        loss, grad = objective_on_threads(str(TEACHER), labelled(grouped(structures)), {"log": "none"}, coeffs, ranks)
+        loss, grad = objective_on_threads(str(TEACHER), labelled(grouped(structures)), options, coeffs, ranks)
         assert abs(loss - one[0]) <= 1e-10 * abs(one[0])
         assert numpy.max(numpy.abs(grad - one[1])) <= 1e-5 * numpy.max(numpy.abs(one[1]))
 
@@ -313,7 +314,7 @@ def test_share():
     assert share(training_set, 1, 2) == [1, 3, 4, 5]
 
 
-@pytest.mark.parametrize("options, loss_tol, grad_tol", [(MLP_ALGORITHM, 1e-12, 1e-10), ({}, 1e-10, 1e-5)], ids=["mlp", "recipe"])
+@pytest.mark.parametrize("options, loss_tol, grad_tol", [(MLP_ALGORITHM, 1e-12, 1e-10), ({"reg_param": "1e-10"}, 1e-10, 1e-5)], ids=["mlp", "recipe"])
 def test_threads(options, loss_tol, grad_tol, structures):
     """The objective and its gradient do not depend on how many threads share the structures, to rounding.
 
