@@ -20,6 +20,8 @@
 
 // Options of an MTP fit.
 struct MTPFitOptions : FitOptions {
+    MTPFitOptions() { varpro_fraction = 1.0; }
+
     double penalty_weight = 1e-6;
     double reg_param = 1e-14;       // regularization of the linear coefficients; a linear fit that builds it multiplies it by max(1, A_ii) / N
     double scale_by_force = 0.0;    // > 0 weighs each force by scale_by_force / (|F|^2 + scale_by_force)
